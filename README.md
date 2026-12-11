@@ -60,9 +60,13 @@ CPU 本体的完整评测走助教框架的 `make`（正确性、IPC、面积、
 ```sh
 scripts/gen.sh v0 generate.Generate v0/build/generated-correctness
 scripts/test-correctness.sh --rebuild
+
+# 一次跑完全部 correctness（含 qsort/pi）、全部 perf IPC 和官方 opt 面积
+scripts/evaluate.sh
 ```
 
 正确性脚本默认跳过运行时间较长的 `correctness_qsort` 和 `correctness_pi`。
+需要把它们与 IPC、面积放在同一次评测中时，使用 `scripts/evaluate.sh`。
 
 ## Chisel 语言版本
 

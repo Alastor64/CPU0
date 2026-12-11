@@ -19,6 +19,7 @@
 | `gen.sh` | 运行 Chisel 导出主类，生成 SystemVerilog |
 | `sim.sh` | 用 Verilator 编译设计、测试台并运行仿真 |
 | `test-correctness.sh` | 生成或复用 CPU 仿真器并运行 correctness 用例 |
+| `evaluate.sh` | 一次完成全部正确性、IPC 和面积评测，并生成合并摘要 |
 | `synth.sh` | 用 Yosys 估算面积，用 OpenSTA 估算时序 |
 | `publish.sh` | 把生成的 CPU RTL 同步到 `CPU-submit`，可选提交和推送 |
 
@@ -178,6 +179,45 @@ scripts/test-correctness.sh --rebuild
 
 按此流程重新构建时，需要先运行 `source scripts/env.sh`，或者在课程框架中
 配置可用的 Verilator。脚本只复用已有 `SIM` 时不需要重新构建。
+
+### `evaluate.sh`
+
+```sh
+scripts/evaluate.sh
+```
+
+从当前 Chisel 源码生成 RTL、编译课程框架仿真器，然后运行：
+
+1. 全部 `correctness_*`，**不会跳过 `correctness_qsort` 和 `correctness_pi`**；
+2. 全部 `perf_*`，逐项计算 `instructions / cycles` 和 IPC 几何平均；
+3. 助教框架的完整综合流程，默认使用 `opt` 模式和 2.0 ns 目标周期；
+4. 输出合并后的 `v0/build/evaluate/summary.txt` 与 `summary.json`。
+
+即使某个正确性用例或性能测试失败，脚本仍会继续运行其他用例和综合，便于
+一次得到完整的失败清单与面积结果。最终退出码非零表示至少一个阶段失败。
+
+常用参数：
+
+| 参数 | 作用 |
+| --- | --- |
+| `--mode opt\|diagnose` | 综合模式，默认官方面积口径 `opt` |
+| `--clock-period <ns>` | 目标时钟周期，默认 `2.0` ns |
+| `--max-cycles <数量>` | 单个用例周期上限，默认 `20000000` |
+| `--latency <数值>` | 测试台响应延迟，默认 `10` |
+| `--jobs <数量>` | 编译并行任务数，默认 `4` |
+| `--reuse` | 复用已有的 RTL 和仿真器 |
+| `--skip-correctness` | 显式跳过正确性，只测 IPC 与面积 |
+| `--skip-area` | 显式跳过综合，只测正确性与 IPC |
+
+主要产物：
+
+| 路径 | 内容 |
+| --- | --- |
+| `v0/build/evaluate/summary.txt` | 人可读的合并摘要 |
+| `v0/build/evaluate/summary.json` | 可脚本读取的合并结果 |
+| `v0/build/evaluate/logs/correctness/` | 每个正确性用例的完整日志 |
+| `v0/build/evaluate/logs/perf/` | 每个 IPC 基准的完整日志 |
+| `v0/build/evaluate/synth/<模式>/` | 官方面积、时序、模块层次与网表报告 |
 
 ## 综合与时序
 
