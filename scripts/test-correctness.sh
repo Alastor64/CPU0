@@ -97,7 +97,7 @@ if [ ! -d "$framework/testcases" ]; then
 fi
 
 if [ "$rebuild" -eq 1 ] || [ ! -x "$sim" ]; then
-  "$scripts_dir/gen.sh" v0 cpu.generate.Generate "$generated_rel"
+  "$scripts_dir/gen.sh" v0 generate.Generate "$generated_rel"
   printf 'student_top.sv\n' > "$filelist"
   "$MAKE" -C "$framework" build \
     FILELIST="$filelist" \

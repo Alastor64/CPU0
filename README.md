@@ -21,8 +21,8 @@ my/
 `v0` 和 `learn` 是两个相互独立的 sbt 工程：它们各自有 `build.sbt`，互不影响，
 但共用 `scripts/` 里的同一套「生成 → 仿真 → 综合」流程，避免重复造轮子。
 
-CPU 实现位于 `v0/src/main/scala/core/`，生成入口仍为
-`v0/src/main/scala/cpu/Generate.scala`。`v0/src/test/scala/partner/` 中保留
+CPU 实现位于 `v0/src/main/scala/core/`，生成入口位于
+`v0/src/main/scala/generate/Generate.scala`。`v0/src/test/scala/partner/` 中保留
 与当前实现接口兼容的算术模块测试；`v0/tb/` 和 `scripts/test-correctness.sh`
 继续作为主要仿真与课程正确性回归流程。
 
@@ -58,7 +58,7 @@ CPU 本体的完整评测走助教框架的 `make`（正确性、IPC、面积、
 常用 CPU 检查命令：
 
 ```sh
-scripts/gen.sh v0 cpu.generate.Generate v0/build/generated-correctness
+scripts/gen.sh v0 generate.Generate v0/build/generated-correctness
 scripts/test-correctness.sh --rebuild
 ```
 

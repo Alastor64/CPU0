@@ -96,7 +96,7 @@ scripts/gen.sh <工程目录> <导出主类> [输出目录]
 
 ```sh
 # 导出 CPU 顶层 student_top.sv
-scripts/gen.sh v0 cpu.generate.Generate v0/build/generated
+scripts/gen.sh v0 generate.Generate v0/build/generated
 
 # 导出 learn 中的所有示例模块
 scripts/gen.sh learn learn.Generate learn/build/generated
