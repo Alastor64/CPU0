@@ -653,8 +653,8 @@ class LSU extends Executer(memoryOrdering=true){
   val loadIndexWidth=math.max(1,log2Ceil(loadConcurrency))
   val lsuIO= IO(new Bundle {
     val robs = Input(Vec(ROBWidth,new ROB))
-    val l = Input(UInt(4.W))
-    val r = Input(UInt(4.W))
+    val l = Input(UInt(robIndexBits.W))
+    val r = Input(UInt(robIndexBits.W))
 
     val addr_valid = Input(Bool())
     val addr_id = Input(UInt(loadIndexWidth.W))
@@ -723,7 +723,7 @@ class LSU extends Executer(memoryOrdering=true){
   // RS blocks unknown/overlapping older stores. Cover the one-cycle gap
   // after a store leaves RS and before its registered CDB marks ROB ready.
   val store_cdb_pending=VecInit((0 until ROBWidth).map{j=>
-    (j.U(4.W)-lsuIO.l)<(lsuIO.r-lsuIO.l) && lsuIO.robs(j).type_ > 0.S &&
+    (j.U(robIndexBits.W)-lsuIO.l)<(lsuIO.r-lsuIO.l) && lsuIO.robs(j).type_ > 0.S &&
       !lsuIO.robs(j).ready && io.cdbs(ALU_NUM).valid &&
       io.cdbs(ALU_NUM).id===lsuIO.robs(j).id
   }).asUInt.orR
@@ -793,7 +793,7 @@ class LSU extends Executer(memoryOrdering=true){
         for(i<-0 until ROBWidth){
           when(i.U<(lsuIO.r-lsuIO.l)){
             val rb=Wire(new ROB)
-            rb:=lsuIO.robs(ringIndex(lsuIO.l,i.U))
+            rb:=lsuIO.robs(robIndex(lsuIO.l,i.U))
             when(rb.ready && rb.id<temp_rs.id && rb.type_ > 0.S &&
               rb.dest.asUInt<R && rb.dest.asUInt+rb.type_.asUInt>L){
               for(j<-0 until 4){

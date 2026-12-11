@@ -30,8 +30,8 @@ class Committer extends Module{
     val out_flush = Output(Bool())
     val out_flushval = Output(UInt(32.W))
     val out_newaddr = Output(UInt(32.W))
-    val out_l = Output(UInt(4.W))
-    val out_r = Output(UInt(4.W))
+    val out_l = Output(UInt(robIndexBits.W))
+    val out_r = Output(UInt(robIndexBits.W))
     val out_space = Output(UInt(32.W))
     val out_robs= Output(Vec(ROBWidth,new ROB))
 
@@ -41,8 +41,8 @@ class Committer extends Module{
     val out_predictor_addr = Output(UInt(32.W))
     val out_predictor_res = Output(UInt(32.W))
   })
-  val l = RegInit(0.U(4.W))
-  val r = RegInit(0.U(4.W))
+  val l = RegInit(0.U(robIndexBits.W))
+  val r = RegInit(0.U(robIndexBits.W))
   val cur_rb = Reg(new ROB)
   val init = Wire(new ROB)
   init.id := 0.U
@@ -100,7 +100,7 @@ class Committer extends Module{
     {
       for (j<-0 until ROBWidth)
       {
-        when ((j.U(4.W)-l)<(r-l)&&io.cdbs(i).valid&&robs(j).id===io.cdbs(i).id&&robs(j).ready===false.B)
+        when ((j.U(robIndexBits.W)-l)<(r-l)&&io.cdbs(i).valid&&robs(j).id===io.cdbs(i).id&&robs(j).ready===false.B)
         {
             when (io.cdbs(i).dest=/=(-2).S)//-2 is for branch operations, -1 is for halt
             {
@@ -116,13 +116,13 @@ class Committer extends Module{
     for (i<-0 until issueWidth)//receiving ROBs
     {
       when (i.U<io.valid_num){
-        robs(ringIndex(r,i.U)):=io.in_robs(i)
-        recovered(ringIndex(r,i.U)):=false.B
+        robs(robIndex(r,i.U)):=io.in_robs(i)
+        recovered(robIndex(r,i.U)):=false.B
       }
     }
     r:=r+io.valid_num
     for(i<-0 until issueWidth){
-        val index=ringIndex(l,i.U)
+        val index=robIndex(l,i.U)
         when (proceed(i) && i.U<(r-l) && completed(index).ready){//commit a ready prefix
             val rb = Wire(new ROB)
             rb:=completed(index)
@@ -177,7 +177,7 @@ class Committer extends Module{
     // Physical indexing avoids a bank of rotating ROB muxes in this scan.
     val branch_result=io.cdbs(ALU_NUM+1)
     for(index<-0 until ROBWidth){
-        when((index.U(4.W)-l)<(r-l) && !robs(index).ready && robs(index).type_ < 0.S &&
+        when((index.U(robIndexBits.W)-l)<(r-l) && !robs(index).ready && robs(index).type_ < 0.S &&
           branch_result.valid && branch_result.dest===(-2).S &&
           branch_result.id===robs(index).id && branch_result.value(0)){
           io.out_flush:=true.B
@@ -192,7 +192,7 @@ class Committer extends Module{
       r:=recovery_index+1.U
       recovered(recovery_index):=true.B
       for(index<-0 until ROBWidth){
-        val age=index.U(4.W)-l
+        val age=index.U(robIndexBits.W)-l
         when(age<(r-l) && age>(recovery_index-l)){
           robs(index).ready:=false.B
           recovered(index):=false.B

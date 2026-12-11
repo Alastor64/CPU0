@@ -616,7 +616,7 @@ class CPU extends Module{
       // exclude the retiring prefix so it cannot recreate a dead producer tag.
       for(reg<-1 until 32){regs(reg).prod:=(-1).S}
       for(age<-0 until ROBWidth){
-        val rb=committer.io.out_robs(ringIndex(committer.io.out_l,age.U))
+        val rb=committer.io.out_robs(robIndex(committer.io.out_l,age.U))
         when(age.U>=committer.io.out_commit_num &&
           age.U<(committer.io.out_r-committer.io.out_l) && rb.id<=flush_val.asUInt &&
           rb.type_ === 0.S){

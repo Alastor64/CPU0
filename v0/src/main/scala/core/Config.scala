@@ -3,8 +3,9 @@ import chisel3._
 import chisel3.util._
 
 object CPUConfig {
-  // Keep modulo-16 arithmetic on an explicit four-bit net before indexing packed
-  // Vec[Bundle] RTL. Otherwise Verilator 5.020 can widen an inlined index sum.
+  // Keep modulo-16 arithmetic on an explicit four-bit net before indexing the
+  // 16-entry instruction/issue buffers. Otherwise Verilator 5.020 can widen an
+  // inlined index sum.
   def ringIndex(ptr: UInt, step: UInt): UInt = {
     val index = Wire(UInt(4.W))
     index := ptr + step
@@ -17,7 +18,19 @@ object CPUConfig {
   require(loadConcurrency >= 1)
   val storeBufferWidth: Int = 4
   require(storeBufferWidth >= 1)
-  val ROBWidth: Int = 16
+  val ROBWidth: Int = 32
+  require(ROBWidth >= 2 && isPow2(ROBWidth))
+  val robIndexBits: Int = log2Ceil(ROBWidth)
+
+  // ROB indexing is independent from ringIndex: the instruction/issue buffers
+  // remain 16 entries while the reorder buffer can be resized independently.
+  def robIndex(ptr: UInt, step: UInt): UInt = {
+    val index = Wire(UInt(robIndexBits.W))
+    index := ptr + step
+    dontTouch(index)
+    index
+  }
+
   val RSWidth: Int = 16
   val ALU_NUM: Int = 4
   val issuerBufferWidth: Int = 16
