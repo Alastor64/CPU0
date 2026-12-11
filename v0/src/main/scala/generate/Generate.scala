@@ -52,8 +52,24 @@ object Generate extends App {
    * warning compares the first module with the file name even though the
    * requested top module is student_top, so suppress only that cosmetic warning.
    */
-  val finalSv =
-    "/* verilator lint_off DECLFILENAME */\n" + noInlineSv
+  /*
+   * CIRCT intentionally emits signals whose unused bits are optimized away by
+   * the consumer and leaves optional outputs unconnected. Verilator reports
+   * these expected patterns hundreds of times under -Wall, drowning out real
+   * diagnostics in the OJ build log. Suppress only the generated-netlist
+   * categories observed in this design, then restore normal checking at EOF.
+   */
+  val lintHeader =
+    """/* verilator lint_off DECLFILENAME */
+      |/* verilator lint_off UNUSEDSIGNAL */
+      |/* verilator lint_off PINCONNECTEMPTY */
+      |""".stripMargin
+  val lintFooter =
+    """/* verilator lint_on PINCONNECTEMPTY */
+      |/* verilator lint_on UNUSEDSIGNAL */
+      |/* verilator lint_on DECLFILENAME */
+      |""".stripMargin
+  val finalSv = lintHeader + noInlineSv + lintFooter
   val file = new java.io.File(outDir, "student_top.sv")
   java.nio.file.Files.write(file.toPath, finalSv.getBytes("UTF-8"))
   println(s"[gen] $file")
