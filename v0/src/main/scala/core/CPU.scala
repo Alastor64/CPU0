@@ -74,13 +74,15 @@ class CPU extends Module{
     val decoder = Module(new Decoder)
     val predictor = Module(new Predictor)
 
-    // Ordered AXI responses name an I-cache bank, a load slot, or a store miss.
+    // Ordered AXI responses name an I-cache bank, a load slot, a store miss,
+    // or the single forward-prefetch stream.
     val loadIndexWidth=math.max(1,log2Ceil(loadConcurrency))
-    val readDepth=issueWidth+loadConcurrency
+    val readDepth=issueWidth+loadConcurrency+1
     val readPtrWidth=math.max(1,log2Ceil(readDepth))
-    val readOwnerWidth=math.max(1,log2Ceil(issueWidth+loadConcurrency+1))
+    val readOwnerWidth=math.max(1,log2Ceil(issueWidth+loadConcurrency+2))
     val storeReadOwner=issueWidth+loadConcurrency
-    val read_busy=RegInit(VecInit(Seq.fill(issueWidth+loadConcurrency+1)(false.B)))
+    val prefetchReadOwner=storeReadOwner+1
+    val read_busy=RegInit(VecInit(Seq.fill(issueWidth+loadConcurrency+2)(false.B)))
     val read_pending=RegInit(false.B)
     val read_addr=Reg(UInt(32.W))
     val read_owner=Reg(UInt(readOwnerWidth.W))
@@ -113,6 +115,11 @@ class CPU extends Module{
     val load_dcache_active=RegInit(false.B)
     val load_dcache_slot=Reg(UInt(loadIndexWidth.W))
     val load_cancel=RegInit(false.B)
+    val prefetch_valid=RegInit(false.B)
+    val prefetch_addr=Reg(UInt(32.W))
+    val prefetch_data=Reg(UInt(32.W))
+    val prefetch_data_valid=RegInit(false.B)
+    val prefetch_replay_active=RegInit(false.B)
     val storePtrWidth=math.max(1,log2Ceil(storeBufferWidth))
     val store_buffer_addr=Reg(Vec(storeBufferWidth,UInt(32.W)))
     val store_buffer_value=Reg(Vec(storeBufferWidth,UInt(32.W)))
@@ -209,6 +216,22 @@ class CPU extends Module{
       lsu.lsuIO.store_addr(i):=store_view_addr(i)
       lsu.lsuIO.store_value(i):=store_view_value(i)
       lsu.lsuIO.store_mask(i):=store_view_mask(i)
+    }
+    // A refill may be stale with respect to committed stores that have not yet
+    // reached the D-cache. Overlay them in FIFO order so younger bytes win.
+    def mergeCommittedStores(wordAddr: UInt, memoryData: UInt): UInt = {
+      val bytes=Wire(Vec(4,UInt(8.W)))
+      for(byte<-0 until 4){bytes(byte):=memoryData(8*byte+7,8*byte)}
+      for(k<-0 until storeBufferWidth){
+        for(byte<-0 until 4){
+          val byte_addr=store_view_addr(k)+byte.U
+          when(store_view_valid(k) && store_view_mask(k)(byte) &&
+            (byte_addr&"hfffffffc".U)===(wordAddr&"hfffffffc".U)){
+            bytes(byte_addr(1,0)):=store_view_value(k)(8*byte+7,8*byte)
+          }
+        }
+      }
+      bytes.asUInt
     }
     val store_head_hazard=VecInit((0 until loadConcurrency).map{load=>
       load_valid(load) && VecInit((0 until 4).map{byte=>
@@ -391,20 +414,11 @@ class CPU extends Module{
     when(load_cancel){Dcache.io.clear_status:=true.B}
     when(load_dcache_active && load_stage(load_dcache_slot)===3.U){
       Dcache.io.need_load:=false.B
-      val replay_bytes=Wire(Vec(4,UInt(8.W)))
-      for(byte<-0 until 4){replay_bytes(byte):=load_data(load_dcache_slot)(8*byte+7,8*byte)}
-      // Committed stores are older than the replaying load. Apply them in FIFO
-      // age order so the youngest store wins each byte of the old memory word.
-      for(k<-0 until storeBufferWidth){
-        for(byte<-0 until 4){
-          val byte_addr=store_view_addr(k)+byte.U
-          when(store_view_valid(k) && store_view_mask(k)(byte) &&
-            (byte_addr&"hfffffffc".U)===(load_addr(load_dcache_slot)&"hfffffffc".U)){
-            replay_bytes(byte_addr(1,0)):=store_view_value(k)(8*byte+7,8*byte)
-          }
-        }
-      }
-      Dcache.io.new_data:=replay_bytes.asUInt
+      Dcache.io.new_data:=mergeCommittedStores(load_addr(load_dcache_slot),load_data(load_dcache_slot))
+    }
+    when(prefetch_replay_active){
+      Dcache.io.need_load:=false.B
+      Dcache.io.new_data:=mergeCommittedStores(prefetch_addr,prefetch_data)
     }
     val replay_slots=WireInit(VecInit((0 until loadConcurrency).map{i=>
       load_valid(i)&&load_stage(i)===2.U
@@ -426,6 +440,10 @@ class CPU extends Module{
         }
         load_valid(load_dcache_slot):=false.B
         load_dcache_active:=false.B
+      }.elsewhen(prefetch_replay_active){
+        prefetch_valid:=false.B
+        prefetch_data_valid:=false.B
+        prefetch_replay_active:=false.B
       }
     }
     // A new query may follow a load hit immediately; its active assignment must
@@ -460,6 +478,10 @@ class CPU extends Module{
         load_dcache_slot:=lsu.lsuIO.out_id
         lsu.lsuIO.addr_received:=true.B
         lsu.lsuIO.addr_received_id:=lsu.lsuIO.out_id
+      }.elsewhen(prefetch_data_valid && !prefetch_replay_active && !halt){
+        Dcache.io.load_valid:=true.B
+        Dcache.io.addr:=prefetch_addr & "hfffffffc".U
+        prefetch_replay_active:=true.B
       }
     }
 
@@ -486,6 +508,10 @@ class CPU extends Module{
         !read_discards(read_head) && !redirect
     }
     Dcache.io.new_valid:=read_r_fire && read_owners(read_head)===storeReadOwner.U
+    when(read_r_fire && read_owners(read_head)===prefetchReadOwner.U){
+      prefetch_data:=io.rdata
+      prefetch_data_valid:=true.B
+    }
     for(i<-0 until loadConcurrency){
       when(read_r_fire && read_owners(read_head)===(issueWidth+i).U &&
         load_valid(i) && load_stage(i)===1.U){
@@ -521,11 +547,17 @@ class CPU extends Module{
       read_count:=Mux(read_ar_fire,read_count+1.U,read_count-1.U)
     }
 
-    // D-cache first, then the lowest numbered I-cache bank. Each load slot has
-    // its own busy bit, so independent D-cache misses can share the read FIFO.
+    // D-cache demand first, then the lowest numbered I-cache bank. Forward
+    // prefetch is deliberately set first so higher-priority owners override it.
     val read_selected=WireDefault(false.B)
     val read_selected_owner=WireDefault(0.U(readOwnerWidth.W))
     val read_selected_addr=WireDefault(0.U(32.W))
+    when(prefetch_valid && !prefetch_data_valid && !prefetch_replay_active &&
+      !read_busy(prefetchReadOwner) && !halt){
+      read_selected:=true.B
+      read_selected_owner:=prefetchReadOwner.U
+      read_selected_addr:=prefetch_addr
+    }
     for(i<-(issueWidth-1) to 0 by -1){
       when(fetch_active && Icache(i).io.out_neednew && !read_busy(i) && !redirect){
         read_selected:=true.B
@@ -566,6 +598,12 @@ class CPU extends Module{
         load_stage(load_dcache_slot):=1.U
         load_dcache_active:=false.B
         load_cancel:=true.B
+        when(!prefetch_valid && !read_busy(prefetchReadOwner) &&
+          Dcache.io.out_addr<"h0ffffffc".U){
+          prefetch_valid:=true.B
+          prefetch_addr:=Dcache.io.out_addr+4.U
+          prefetch_data_valid:=false.B
+        }
       }
     }
 
