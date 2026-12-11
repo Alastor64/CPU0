@@ -20,6 +20,7 @@
 | `sim.sh` | 用 Verilator 编译设计、测试台并运行仿真 |
 | `test-correctness.sh` | 生成或复用 CPU 仿真器并运行 correctness 用例 |
 | `evaluate.sh` | 一次完成全部正确性、IPC 和面积评测，并生成合并摘要 |
+| `area.sh` | 只生成（或复用）RTL 并测量综合面积，不编译或运行仿真 |
 | `synth.sh` | 用 Yosys 估算面积，用 OpenSTA 估算时序 |
 | `publish.sh` | 把生成的 CPU RTL 同步到 `CPU-submit`，可选提交和推送 |
 
@@ -220,6 +221,31 @@ scripts/evaluate.sh
 | `v0/build/evaluate/synth/<模式>/` | 官方面积、时序、模块层次与网表报告 |
 
 ## 综合与时序
+
+### `area.sh`
+
+```sh
+scripts/area.sh
+scripts/area.sh --mode diagnose
+scripts/area.sh --rtl v0/build/evaluate/generated/student_top.sv
+```
+
+`area.sh` 只做面积评估，不编译仿真器，也不运行 correctness 或性能用例。
+默认从当前 Chisel 源码生成 RTL；`--rtl` 可直接复用另一个脚本已经生成的
+`student_top.sv`，`--reuse` 则复用上一次 `area.sh` 生成的 RTL。
+
+所有产物都写入独立的 `v0/build/area/`，不会覆盖 `evaluate/` 或 correctness
+构建目录。综合模式和目标周期分别由 `--mode opt|diagnose` 与
+`--clock-period <ns>` 控制，默认值与官方评测一致。
+
+主要输出：
+
+| 路径 | 内容 |
+| --- | --- |
+| `v0/build/area/synth/<模式>/report.txt` | 完整面积、时序与模块层次报告 |
+| `v0/build/area/synth/<模式>/report.json` | 机器可读报告 |
+| `v0/build/area/logs/generate.log` | Chisel 生成日志（使用 `--rtl` 时不存在） |
+| `v0/build/area/logs/synth.log` | 综合日志 |
 
 ### `synth.sh`
 
