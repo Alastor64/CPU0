@@ -10,12 +10,34 @@ import chisel3.util._
 
 import Config.CPUConfig.issueWidth
 
+/** Stable bit layout shared by fetch metadata and resolved branch ROB entries. */
+object PredictionBits {
+  val predictedTaken = 0
+  val usedGshare = 1
+  val predictorsDiffer = 2
+  val globalHistoryLsb = 3
+  val localHistoryLsb = globalHistoryLsb + PBIT
+  val mispredicted = 30
+  val btbApplied = 31
+}
+
+/** One committed conditional branch ready for predictor training. */
+class PredictorUpdate extends Bundle {
+  val valid = Bool()
+  val pc = UInt(32.W)
+  val globalHistory = UInt(PBIT.W)
+  val localHistory = UInt(KBIT.W)
+  val usedGshare = Bool()
+  val predictorsDiffer = Bool()
+  val predictedTaken = Bool()
+  val mispredicted = Bool()
+}
+
 class Predictor extends Module {//0 cycle
   val io = IO(new Bundle {
     val qaddrs = Input(Vec(issueWidth,UInt(32.W)))
-    val uvalid = Input(Bool())
-    val uaddr = Input(UInt(32.W))
-    val ures = Input(UInt(32.W))
+    val updates = Input(Vec(issueWidth,new PredictorUpdate))
+    val updateSpace = Output(UInt(log2Ceil(predictorUpdateQueueDepth+1).W))
     val out = Output(Vec(issueWidth,UInt(32.W)))
     val btb_hit = Output(Vec(issueWidth,Bool()))
     val btb_target = Output(Vec(issueWidth,UInt(32.W)))
@@ -71,40 +93,65 @@ class Predictor extends Module {//0 cycle
     }
   }
 
-//update
-    when (io.uvalid===true.B){
-        val _subaddr = Wire(UInt(PBIT.W))
-        val _localhistory = Wire(UInt(KBIT.W))
-        val globalhistory = Wire(UInt(PBIT.W))
-        val reverted = Wire(Bool())
-        val taken = Wire(Bool())
-        val _used = Wire(Bool())
-        val _different_result = Wire(Bool())
-        _subaddr := io.uaddr(PBIT+1,2)
-        _localhistory := io.ures(PBIT+KBIT+3,PBIT+4)
-        globalhistory := io.ures(PBIT+3,4)
-        reverted := io.ures(0)
-        taken := io.ures(1)
-        _used := io.ures(2)
-        _different_result := io.ures(3)
-        when (reverted===true.B){
-            when(_different_result===true.B){
-                score(_subaddr):=Mux(_used,Mux(score(_subaddr)===0.U,0.U,score(_subaddr)-1.U),Mux(score(_subaddr)===3.U,3.U,score(_subaddr)+1.U))
-            }
-        }.otherwise{
-            when(_different_result===true.B){
-                score(_subaddr):=Mux(_used,Mux(score(_subaddr)===3.U,3.U,score(_subaddr)+1.U),Mux(score(_subaddr)===0.U,0.U,score(_subaddr)-1.U))
-            }
-        }
-        val tkrev = Wire(Bool())
-        tkrev := taken^reverted
-        val temp = Wire(UInt(2.W))
-        temp := Gshare_status(_subaddr^globalhistory)
-        Gshare_status(_subaddr^globalhistory) := Mux(tkrev,Mux(temp===3.U,3.U,temp+1.U),Mux(temp===0.U,0.U,temp-1.U))
-        val temp2=Wire(UInt(2.W))
-        temp2 := PHT(Cat(_subaddr,_localhistory))
-        PHT(Cat(_subaddr,_localhistory)):=  Mux(tkrev,Mux(temp2===3.U,3.U,temp2+1.U),Mux(temp2===0.U,0.U,temp2-1.U))
-        history:= Cat(history(PBIT-2,0),tkrev)
-        LHT(_subaddr) := Cat(LHT(_subaddr)(KBIT-2,0),tkrev)
+  // Commit may produce up to issueWidth updates per cycle. Keep them in program
+  // order and train one branch per cycle in this first implementation stage.
+  val updateQueue=RegInit(VecInit(Seq.fill(predictorUpdateQueueDepth)(0.U.asTypeOf(new PredictorUpdate))))
+  val updateHead=RegInit(0.U(log2Ceil(predictorUpdateQueueDepth).W))
+  val updateTail=RegInit(0.U(log2Ceil(predictorUpdateQueueDepth).W))
+  val updateCount=RegInit(0.U(log2Ceil(predictorUpdateQueueDepth+1).W))
+
+  val enqueueValid=VecInit(io.updates.map(_.valid))
+  val enqueueCount=PopCount(enqueueValid.asUInt)
+  val enqueueOffsets=VecInit((0 until issueWidth).map { i =>
+    if (i == 0) 0.U else PopCount(VecInit(io.updates.take(i).map(_.valid)).asUInt)
+  })
+  val dequeueFire=updateCount=/=0.U
+  io.updateSpace:=(predictorUpdateQueueDepth.U-updateCount)
+
+  assert(io.updateSpace>=enqueueCount, "predictor update queue overflow")
+
+  for(i<-0 until issueWidth){
+    when(io.updates(i).valid){
+      val rawIndex=updateTail+&enqueueOffsets(i)
+      val queueIndex=Wire(UInt(log2Ceil(predictorUpdateQueueDepth).W))
+      queueIndex:=Mux(rawIndex>=predictorUpdateQueueDepth.U,rawIndex-predictorUpdateQueueDepth.U,rawIndex)
+      updateQueue(queueIndex):=io.updates(i)
     }
+  }
+
+  val nextUpdateCount=updateCount+enqueueCount-dequeueFire.asUInt
+  when(dequeueFire){
+    val currentUpdate=updateQueue(updateHead)
+    val subaddr=Wire(UInt(PBIT.W))
+    val actualTaken=Wire(Bool())
+    val phtIndex=Wire(UInt((PBIT+KBIT).W))
+    val gshareIndex=Wire(UInt(PBIT.W))
+    subaddr:=currentUpdate.pc(PBIT+1,2)
+    actualTaken:=currentUpdate.predictedTaken^currentUpdate.mispredicted
+    phtIndex:=Cat(subaddr,currentUpdate.localHistory)
+    gshareIndex:=subaddr^currentUpdate.globalHistory
+
+    when(currentUpdate.predictorsDiffer){
+      score(subaddr):=Mux(!currentUpdate.mispredicted,
+        Mux(score(subaddr)===3.U,3.U,score(subaddr)+1.U),
+        Mux(score(subaddr)===0.U,0.U,score(subaddr)-1.U))
+    }
+
+    val gshareCounter=Gshare_status(gshareIndex)
+    Gshare_status(gshareIndex):=Mux(actualTaken,
+      Mux(gshareCounter===3.U,3.U,gshareCounter+1.U),
+      Mux(gshareCounter===0.U,0.U,gshareCounter-1.U))
+
+    val phtCounter=PHT(phtIndex)
+    PHT(phtIndex):=Mux(actualTaken,
+      Mux(phtCounter===3.U,3.U,phtCounter+1.U),
+      Mux(phtCounter===0.U,0.U,phtCounter-1.U))
+
+    history:=Cat(history(PBIT-2,0),actualTaken)
+    LHT(subaddr):=Cat(LHT(subaddr)(KBIT-2,0),actualTaken)
+  }
+
+  when(enqueueCount=/=0.U){updateTail:=updateTail+enqueueCount}
+  when(dequeueFire){updateHead:=updateHead+1.U}
+  updateCount:=nextUpdateCount
 }

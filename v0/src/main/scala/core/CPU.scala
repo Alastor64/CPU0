@@ -184,9 +184,8 @@ class CPU extends Module{
     decoder.io.clear_valid:=redirect
     decoder.io.valid_num:=0.U
     decoder.io.id.foreach(_:=0.U);decoder.io.opcode.foreach(_:=0.U)
-    predictor.io.uvalid:=committer.io.out_predictor_valid
-    predictor.io.uaddr:=committer.io.out_predictor_addr
-    predictor.io.ures:=committer.io.out_predictor_res
+    committer.io.predictor_space:=predictor.io.updateSpace
+    predictor.io.updates:=committer.io.out_predictor
     mult.io.a:=0.U;mult.io.b:=0.U;mult.io.op:=false.B;mult.io.valid:=0.U
     div.io.a:=0.U;div.io.b:=0.U;div.io.op:=false.B;div.io.valid:=0.U
     mult.io.clear_valid:=io.flush_valid;div.io.clear_valid:=io.flush_valid

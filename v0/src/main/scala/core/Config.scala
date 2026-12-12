@@ -30,6 +30,9 @@ object CPUConfig {
   val KSIZE: Int = (1<<(PBIT+KBIT))
   val BTB_SETS: Int = 64
   require(BTB_SETS >= 2 && isPow2(BTB_SETS))
+  // Retired branch outcomes wait here when commit outruns predictor training.
+  val predictorUpdateQueueDepth: Int = 16
+  require(predictorUpdateQueueDepth >= issueWidth && isPow2(predictorUpdateQueueDepth))
 
   //for Cache
   val setSIZE: Int = 256

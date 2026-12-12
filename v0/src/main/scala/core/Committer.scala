@@ -3,6 +3,7 @@ package Committer
 import Config.CPUConfig._
 import ROB._
 import CDB._
+import Predictor._
 import chisel3._
 import chisel3.util._
 
@@ -37,9 +38,8 @@ class Committer extends Module{
 
     val out_halt=Output(Bool())
 
-    val out_predictor_valid = Output(Bool())
-    val out_predictor_addr = Output(UInt(32.W))
-    val out_predictor_res = Output(UInt(32.W))
+    val predictor_space = Input(UInt(32.W))
+    val out_predictor = Output(Vec(issueWidth,new PredictorUpdate))
   })
   val l = RegInit(0.U(4.W))
   val r = RegInit(0.U(4.W))
@@ -65,7 +65,16 @@ class Committer extends Module{
   io.out_reg_valid.foreach(_:=false.B)
   io.out_store_valid:=false.B
   io.out_halt:=false.B
-  io.out_predictor_valid:=false.B
+  io.out_predictor.foreach { update =>
+    update.valid:=false.B
+    update.pc:=0.U
+    update.globalHistory:=0.U
+    update.localHistory:=0.U
+    update.usedGshare:=false.B
+    update.predictorsDiffer:=false.B
+    update.predictedTaken:=false.B
+    update.mispredicted:=false.B
+  }
 
   io.out_store_addr:=0.U
   io.out_store_value:=0.U
@@ -76,19 +85,17 @@ class Committer extends Module{
   io.out_flush:=false.B
   io.out_flushval:=0.U
   io.out_newaddr:=0.U
-  io.out_predictor_addr:=0.U
-  io.out_predictor_res:=0.U
   val waiting=RegInit(false.B)
   val retired=WireInit(VecInit(Seq.fill(issueWidth)(false.B)))
   val proceed=Wire(Vec(issueWidth+1,Bool()))
-  val branch_used=Wire(Vec(issueWidth+1,Bool()))
   proceed(0):= !io.clear_valid
-  branch_used(0):=false.B
   for(i<-0 until issueWidth){
     proceed(i+1):=false.B
-    branch_used(i+1):=branch_used(i)
   }
   io.out_commit_num:=PopCount(retired)
+  // Reserve enough room for every lane so branch retirement has no combinational
+  // path back through the variable number of updates emitted in this cycle.
+  val branchRetireAllowed=io.predictor_space>=issueWidth.U
 
   when (io.clear_valid===true.B){//flush
     l:=0.U
@@ -107,7 +114,11 @@ class Committer extends Module{
                 completed(j).dest:=io.cdbs(i).dest
                 completed(j).value:=io.cdbs(i).value
             }.otherwise{
-                completed(j).value:=robs(j).value+robs(j).value+io.cdbs(i).value
+                completed(j).value:=Cat(
+                  robs(j).value(PredictionBits.btbApplied),
+                  io.cdbs(i).value(0),
+                  robs(j).value(29,0)
+                )
             }
             completed(j).ready:=true.B
         }
@@ -151,21 +162,28 @@ class Committer extends Module{
                     io.out_reg_val(i):=rb.value
                     io.out_reg_prod(i):=rb.id
                 }
-            }.elsewhen(!branch_used(i))//one predictor update port
+            }.elsewhen(branchRetireAllowed)
             {
                 retired(i):=true.B
-                branch_used(i+1):=true.B
-                proceed(i+1):= !rb.value(0) || recovered(index)
-                when (rb.value(0)===1.U && !recovered(index))
+                val mispredicted=rb.value(PredictionBits.mispredicted)
+                proceed(i+1):= !mispredicted || recovered(index)
+                when (mispredicted && !recovered(index))
                 {
                     io.out_flush:=true.B
                     io.out_flushval:=rb.id
                     io.out_newaddr:=rb.dest.asUInt
                     recovery_index:=index
                 }
-                io.out_predictor_valid := true.B
-                io.out_predictor_addr := ~(rb.type_.asUInt)
-                io.out_predictor_res :=  rb.value
+                io.out_predictor(i).valid:=true.B
+                io.out_predictor(i).pc:= ~(rb.type_.asUInt)
+                io.out_predictor(i).globalHistory:=rb.value(
+                  PredictionBits.globalHistoryLsb+PBIT-1,PredictionBits.globalHistoryLsb)
+                io.out_predictor(i).localHistory:=rb.value(
+                  PredictionBits.localHistoryLsb+KBIT-1,PredictionBits.localHistoryLsb)
+                io.out_predictor(i).usedGshare:=rb.value(PredictionBits.usedGshare)
+                io.out_predictor(i).predictorsDiffer:=rb.value(PredictionBits.predictorsDiffer)
+                io.out_predictor(i).predictedTaken:=rb.value(PredictionBits.predictedTaken)
+                io.out_predictor(i).mispredicted:=mispredicted
             }
         }
         when(retired(i)){robs(index).ready:=false.B}
