@@ -47,10 +47,17 @@ class Predictor extends Module {//0 cycle
     val btb_write_target = Input(Vec(issueWidth,UInt(32.W)))
     val btb_write_unconditional = Input(Vec(issueWidth,Bool()))
   })
-  val PHT = RegInit(VecInit(Seq.fill(KSIZE)(1.U(2.W))))//2 bit saturate predictor,used for local prediction
-  val LHT = RegInit(VecInit(Seq.fill(PSIZE)(0.U(KBIT.W))))//k-bit LOCAL HISTORY
-  val Gshare_status = RegInit(VecInit(Seq.fill(PSIZE)(1.U(2.W))))//used for global prediction,00:strongly not taken, 01: weakly not taken, 02: weakly taken, 03: strongly taken
-  val score = RegInit(VecInit(Seq.fill(PSIZE)(1.U(2.W))))//if score>=2,use Gshare, otherwise use BHT
+  // Direction tables are split into one bank per fetch lane. PHT/LHT/SC use
+  // PC[3:2] so branches from the same four-instruction fetch block never conflict.
+  // GShare is split by its final index because the global-history XOR can move it
+  // to another bank; the batch drain checks both bank sets explicitly.
+  val predictorBankBits=log2Ceil(issueWidth)
+  // The low bank bits make the logical banks contiguous enough for the
+  // synthesizer while keeping one physical write per table per cycle.
+  val PHT = RegInit(VecInit(Seq.fill(KSIZE)(1.U(2.W))))
+  val LHT = RegInit(VecInit(Seq.fill(PSIZE)(0.U(KBIT.W))))
+  val Gshare_status = RegInit(VecInit(Seq.fill(PSIZE)(1.U(2.W))))
+  val score = RegInit(VecInit(Seq.fill(PSIZE)(1.U(2.W))))
   val history = RegInit(0.U(PBIT.W))//PBIT bits of committed actual branch outcomes
   val btbIndexWidth=log2Ceil(BTB_SETS)
   val btbTagWidth=32-btbIndexWidth-2
@@ -69,13 +76,27 @@ class Predictor extends Module {//0 cycle
     val used = Wire(Bool())
     val different_result = Wire(Bool())
     val localhistory = Wire(UInt(KBIT.W))
+    val bank = Wire(UInt(predictorBankBits.W))
+    val bankSubaddr = Wire(UInt((PBIT-predictorBankBits).W))
+    val phtAddress = Wire(UInt(log2Ceil(KSIZE/issueWidth).W))
+    val phtPhysicalAddress = Wire(UInt(log2Ceil(KSIZE).W))
+    val lhtPhysicalAddress = Wire(UInt(PBIT.W))
+    val gshareIndex = Wire(UInt(PBIT.W))
     val btb_index=io.qaddrs(i)(btbIndexWidth+1,2)
 
     subaddr := io.qaddrs(i)(PBIT+1,2)
-    localhistory := LHT(subaddr)
-    gshare_res := Gshare_status(subaddr^history)>=2.U
-    pht_res := PHT(Cat(subaddr,localhistory))>=2.U
-    used:= score(subaddr)>=2.U
+    bank:=subaddr(predictorBankBits-1,0)
+    bankSubaddr:=subaddr(PBIT-1,predictorBankBits)
+    gshareIndex:=subaddr^history
+    lhtPhysicalAddress:=Cat(bankSubaddr,bank)
+    localhistory := LHT(lhtPhysicalAddress)
+    phtAddress:=Cat(bankSubaddr,localhistory)
+    phtPhysicalAddress:=Cat(phtAddress,bank)
+    gshare_res := Gshare_status(Cat(
+      gshareIndex(PBIT-1,predictorBankBits),
+      gshareIndex(predictorBankBits-1,0)))>=2.U
+    pht_res := PHT(phtPhysicalAddress)>=2.U
+    used:= score(lhtPhysicalAddress)>=2.U
     different_result := (gshare_res=/=pht_res)
     res := Mux(used,gshare_res,pht_res)
     io.out(i) := Cat(localhistory,history,different_result,used,res)
@@ -105,7 +126,6 @@ class Predictor extends Module {//0 cycle
   val enqueueOffsets=VecInit((0 until issueWidth).map { i =>
     if (i == 0) 0.U else PopCount(VecInit(io.updates.take(i).map(_.valid)).asUInt)
   })
-  val dequeueFire=updateCount=/=0.U
   io.updateSpace:=(predictorUpdateQueueDepth.U-updateCount)
 
   assert(io.updateSpace>=enqueueCount, "predictor update queue overflow")
@@ -119,39 +139,80 @@ class Predictor extends Module {//0 cycle
     }
   }
 
-  val nextUpdateCount=updateCount+enqueueCount-dequeueFire.asUInt
-  when(dequeueFire){
-    val currentUpdate=updateQueue(updateHead)
-    val subaddr=Wire(UInt(PBIT.W))
-    val actualTaken=Wire(Bool())
-    val phtIndex=Wire(UInt((PBIT+KBIT).W))
-    val gshareIndex=Wire(UInt(PBIT.W))
-    subaddr:=currentUpdate.pc(PBIT+1,2)
-    actualTaken:=currentUpdate.predictedTaken^currentUpdate.mispredicted
-    phtIndex:=Cat(subaddr,currentUpdate.localHistory)
-    gshareIndex:=subaddr^currentUpdate.globalHistory
+  // Read the FIFO head as a short ordered window, then drain the longest prefix
+  // that uses unique PHT/LHT/SC and GShare banks.
+  val updateWindow=Wire(Vec(issueWidth,new PredictorUpdate))
+  val drainValid=Wire(Vec(issueWidth,Bool()))
+  val pcBankMask=Wire(Vec(issueWidth+1,UInt(issueWidth.W)))
+  val gshareBankMask=Wire(Vec(issueWidth+1,UInt(issueWidth.W)))
+  pcBankMask(0):=0.U
+  gshareBankMask(0):=0.U
+  for(i<-0 until issueWidth){
+    val rawIndex=updateHead+&i.U
+    val queueIndex=Wire(UInt(log2Ceil(predictorUpdateQueueDepth).W))
+    queueIndex:=Mux(rawIndex>=predictorUpdateQueueDepth.U,rawIndex-predictorUpdateQueueDepth.U,rawIndex)
+    updateWindow(i):=updateQueue(queueIndex)
 
-    when(currentUpdate.predictorsDiffer){
-      score(subaddr):=Mux(!currentUpdate.mispredicted,
-        Mux(score(subaddr)===3.U,3.U,score(subaddr)+1.U),
-        Mux(score(subaddr)===0.U,0.U,score(subaddr)-1.U))
-    }
-
-    val gshareCounter=Gshare_status(gshareIndex)
-    Gshare_status(gshareIndex):=Mux(actualTaken,
-      Mux(gshareCounter===3.U,3.U,gshareCounter+1.U),
-      Mux(gshareCounter===0.U,0.U,gshareCounter-1.U))
-
-    val phtCounter=PHT(phtIndex)
-    PHT(phtIndex):=Mux(actualTaken,
-      Mux(phtCounter===3.U,3.U,phtCounter+1.U),
-      Mux(phtCounter===0.U,0.U,phtCounter-1.U))
-
-    history:=Cat(history(PBIT-2,0),actualTaken)
-    LHT(subaddr):=Cat(LHT(subaddr)(KBIT-2,0),actualTaken)
+    val pcBank=updateWindow(i).pc(predictorBankBits-1,0)
+    val predictionIndex=updateWindow(i).pc(PBIT+1,2)^updateWindow(i).globalHistory
+    val gshareBank=predictionIndex(predictorBankBits-1,0)
+    val pcBankOneHot=UIntToOH(pcBank,issueWidth)
+    val gshareBankOneHot=UIntToOH(gshareBank,issueWidth)
+    val hasPrefix=if (i == 0) true.B else drainValid(i-1)
+    drainValid(i):=hasPrefix &&
+      i.U<updateCount &&
+      (pcBankMask(i)&pcBankOneHot)===0.U &&
+      (gshareBankMask(i)&gshareBankOneHot)===0.U
+    pcBankMask(i+1):=Mux(drainValid(i),pcBankMask(i)|pcBankOneHot,pcBankMask(i))
+    gshareBankMask(i+1):=Mux(drainValid(i),gshareBankMask(i)|gshareBankOneHot,gshareBankMask(i))
   }
+  val drainCount=PopCount(drainValid.asUInt)
 
+  val historyStages=Wire(Vec(issueWidth+1,UInt(PBIT.W)))
+  historyStages(0):=history
+  for(i<-0 until issueWidth){
+    val actualTaken=updateWindow(i).predictedTaken^updateWindow(i).mispredicted
+    historyStages(i+1):=Mux(drainValid(i),
+      Cat(historyStages(i)(PBIT-2,0),actualTaken),
+      historyStages(i))
+
+    when(drainValid(i)){
+      val currentUpdate=updateWindow(i)
+      val subaddr=currentUpdate.pc(PBIT+1,2)
+      val bank=subaddr(predictorBankBits-1,0)
+      val bankSubaddr=subaddr(PBIT-1,predictorBankBits)
+      val phtAddress=Cat(bankSubaddr,currentUpdate.localHistory)
+      val phtPhysicalAddress=Cat(phtAddress,bank)
+      val lhtPhysicalAddress=Cat(bankSubaddr,bank)
+      val gshareIndex=subaddr^currentUpdate.globalHistory
+      val gshareBank=gshareIndex(predictorBankBits-1,0)
+      val gshareBankAddress=gshareIndex(PBIT-1,predictorBankBits)
+      val gsharePhysicalAddress=Cat(gshareBankAddress,gshareBank)
+
+      when(currentUpdate.predictorsDiffer){
+        val oldScore=score(lhtPhysicalAddress)
+        score(lhtPhysicalAddress):=Mux(!currentUpdate.mispredicted,
+          Mux(oldScore===3.U,3.U,oldScore+1.U),
+          Mux(oldScore===0.U,0.U,oldScore-1.U))
+      }
+
+      val gshareCounter=Gshare_status(gsharePhysicalAddress)
+      Gshare_status(gsharePhysicalAddress):=Mux(actualTaken,
+        Mux(gshareCounter===3.U,3.U,gshareCounter+1.U),
+        Mux(gshareCounter===0.U,0.U,gshareCounter-1.U))
+
+      val phtCounter=PHT(phtPhysicalAddress)
+      PHT(phtPhysicalAddress):=Mux(actualTaken,
+        Mux(phtCounter===3.U,3.U,phtCounter+1.U),
+        Mux(phtCounter===0.U,0.U,phtCounter-1.U))
+
+      LHT(lhtPhysicalAddress):=Cat(LHT(lhtPhysicalAddress)(KBIT-2,0),actualTaken)
+    }
+  }
+  history:=historyStages(issueWidth)
+
+  val nextUpdateCount=updateCount+enqueueCount-drainCount
   when(enqueueCount=/=0.U){updateTail:=updateTail+enqueueCount}
-  when(dequeueFire){updateHead:=updateHead+1.U}
+  when(drainCount=/=0.U){updateHead:=updateHead+drainCount}
   updateCount:=nextUpdateCount
 }
