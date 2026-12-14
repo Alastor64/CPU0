@@ -111,6 +111,10 @@ class CPU extends Module{
     val read_head=RegInit(0.U(readPtrWidth.W))
     val read_tail=RegInit(0.U(readPtrWidth.W))
     val read_count=RegInit(0.U(log2Ceil(readDepth+1).W))
+    // The optional data prefetcher relies on free read-queue slots beyond the
+    // demand traffic. Non-power-of-two depths cannot safely use that extra
+    // stream, so keep it disabled while demand reads still run concurrently.
+    val disable_prefetch=(!isPow2(readDepth)).B
     // Keep accepted victims until their ordered B responses. AW/W for the
     // next entry can proceed while earlier entries wait for their responses.
     val writeDepth=4
@@ -598,7 +602,7 @@ class CPU extends Module{
     when(duplicate_hint){prefetch_hint_valid:=false.B}
     // The demand selectors below override this hint. A prefetch uses the same
     // read credits, writeback interlock and stable AR register as a demand.
-    when(prefetch_hint_valid && !prefetch_busy.asUInt.andR && !duplicate_hint &&
+    when(!disable_prefetch && prefetch_hint_valid && !prefetch_busy.asUInt.andR && !duplicate_hint &&
       !stored_hint && !committer.io.out_store_valid && !redirect){
       read_selected:=true.B
       read_selected_owner:=prefetchReadOwner.U+prefetch_slot
