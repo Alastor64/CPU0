@@ -5,8 +5,8 @@ import Config.CPUConfig._
 import chisel3._
 import chisel3.util._
 
-class Cache(val offsetBIT: Int) extends Module{//issueWidth Icache, 1 Dcache
-//Icache offset=4bit, Dache offset=2bit, tagBIT=32-setBIT-offsetBIT
+class Cache(val offsetBIT: Int, val setSIZE: Int) extends Module{
+// offsetBIT 是行内字节偏移位宽，setSIZE 由 CPU 根据 I/D Cache 显式选择。
     val io=IO(new Bundle{
         val load_valid = Input(Bool())//load
         val need_load = Input(Bool())//if cache miss when loading, whether need to wait for the new value from the memory
@@ -34,7 +34,6 @@ class Cache(val offsetBIT: Int) extends Module{//issueWidth Icache, 1 Dcache
 
     })
     io.out_wvalid := false.B
-    val setSIZE = if (offsetBIT == 4) iCacheSets else dCacheSets
     val setBIT = log2Ceil(setSIZE)
     val tagBIT=32-setBIT-offsetBIT
     val n = setSIZE * lineNum

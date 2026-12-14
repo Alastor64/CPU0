@@ -12,14 +12,19 @@ object CPUConfig {
   }
 
   val issueWidth: Int = 4
+  require(issueWidth >= 1 && isPow2(issueWidth),
+    "issueWidth must be a positive power of two")
+  val issueWidthBits = log2Ceil(issueWidth)
+  val fetchWordBits = math.max(1, issueWidthBits)
+  val iCacheOffsetBits = log2Ceil(issueWidth * 4)
   val loadConcurrency: Int = 4
   require(loadConcurrency >= 1)
   val storeBufferWidth: Int = 4
   require(storeBufferWidth >= 1)
-  val ROBWidth: Int = 16
-  val RSWidth: Int = 4
+  val ROBWidth: Int = math.max(16, 2 * issueWidth)
+  val RSWidth: Int = math.max(4, issueWidth)
   val ALU_NUM: Int = 4
-  val issuerBufferWidth: Int = 16
+  val issuerBufferWidth: Int = math.max(16, 2 * issueWidth)
 
   require(isPow2(ROBWidth) && ROBWidth > issueWidth)
   require(isPow2(issuerBufferWidth) && issuerBufferWidth > issueWidth)
@@ -32,7 +37,7 @@ object CPUConfig {
 
   // Live tags form one contiguous range, even across redirect and wrap.
   // The signed difference is unambiguous within half the tag space.
-  val tagBits = 6
+  val tagBits = math.max(6, log2Ceil(ROBWidth) + 1)
   val prodBits = tagBits + 1 // nonnegative tag or -1 for a ready operand
   require(ROBWidth <= (1 << (tagBits - 1)))
   def older(a: UInt, b: UInt): Bool = (a - b)(tagBits - 1)
