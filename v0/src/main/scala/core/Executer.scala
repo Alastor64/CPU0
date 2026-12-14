@@ -210,55 +210,41 @@ class Divider extends Module{//unsigned
     val c = Output(UInt(32.W))
     val received = Output(UInt(32.W))
     })
-    val A = Reg(Vec(32, UInt(32.W)))
-    val B = Reg(Vec(32, UInt(32.W)))
-    val R = Reg(Vec(32, UInt(32.W)))
-    val Q = Reg(Vec(32,UInt(32.W)))
-    val rd =RegInit(VecInit(Seq.fill(32)(0.U(32.W))))
-    val ops= Reg(Vec(32,Bool()))
-    val r= Wire(Vec(32,UInt(33.W)))
-    val subs = Seq.fill(32)(Module(new Subtracter))
-    val received = RegInit(0.U(32.W))
-    received:=io.valid
-    for (i<-0 until 32){
-       if (i==0){
-        r(i):=Cat(0.U(32.W),io.a(31-i))
-        A(i):=io.a
-        B(i):=io.b
-        rd(i):=io.valid
-        ops(i):=io.op
-       }
-       else{
-        r(i):=Cat(R(i-1),A(i-1)(31-i))
-        A(i):=A(i-1)
-        B(i):=B(i-1)
-        rd(i):=rd(i-1)
-        ops(i):=ops(i-1)
-       }
-        subs(i).io.a:=r(i)(31,0)
-        if (i==0){
-          subs(i).io.b:=io.b
-        }
-        else{
-          subs(i).io.b:=B(i-1)
-        }
-       R(i):=Mux(r(i) < subs(i).io.b, r(i)(31,0),subs(i).io.c)
-       if (i==0){
-        Q(i):=Cat(0.U(31.W),r(i) >= subs(i).io.b)
-       }
-       else{
-        Q(i):=Cat(Q(i-1)(30,0),r(i) >= subs(i).io.b)
-       }
-    }
-    when (io.clear_valid===true.B){
-        received:=0.U
-        for (i<-0 until 32){
-          rd(i):=0.U
-        }
-    }
-    io.ready:=rd(31)
-    io.c:=Mux(ops(31),Q(31),R(31))
+    // Hold one request and reuse a single restoring step for all 32 bits.
+    // A waiting ALU holds its request until the registered acceptance pulse.
+    val remaining=RegInit(0.U(6.W))
+    val quotient=Reg(UInt(32.W))
+    val divisor=Reg(UInt(32.W))
+    val remainder=Reg(UInt(32.W))
+    val owner=Reg(UInt(32.W))
+    val wantQuotient=Reg(Bool())
+    val received=RegInit(0.U(32.W))
+    val trial=Cat(remainder,quotient(31))
+    val difference=trial -& divisor
+    val take = !difference(33)
+    val nextR=Mux(take,difference(31,0),trial(31,0))
+    val nextQ=Cat(quotient(30,0),take)
+    io.ready:=Mux(remaining===1.U && !io.clear_valid,owner,0.U)
+    io.c:=Mux(wantQuotient,nextQ,nextR)
     io.received:=received
+    received:=0.U
+    when(io.clear_valid){
+      remaining:=0.U
+    }.elsewhen(remaining>1.U){
+      remaining:=remaining-1.U
+      remainder:=nextR
+      quotient:=nextQ
+    }.elsewhen(io.valid=/=0.U){
+      received:=io.valid
+      remaining:=32.U
+      owner:=io.valid
+      wantQuotient:=io.op
+      quotient:=io.a
+      divisor:=io.b
+      remainder:=0.U
+    }.otherwise{
+      remaining:=0.U
+    }
 }
 
 
@@ -270,14 +256,14 @@ class Executer(val memoryOrdering:Boolean=false) extends Module{
     val cdbs = Input(Vec(ALU_NUM+2,new CDB))
 
     val clear_valid = Input(Bool())
-    val clear_id = Input(SInt(32.W))
+    val clear_id = Input(SInt(prodBits.W))
     val squash_valid = Input(Bool())
 
     val out_cdb = Output(new CDB)
     val out_space = Output(UInt(32.W))
   })
-  val l = RegInit(0.U(4.W))
-  val r = RegInit(0.U(4.W))
+  val l = RegInit(0.U(rsBits.W))
+  val r = RegInit(0.U(rsBits.W))
   val rss = Reg(Vec(RSWidth, new RS()))
   val cur_rs = Reg(new RS)
   val in_process=RegInit(false.B)
@@ -286,7 +272,7 @@ class Executer(val memoryOrdering:Boolean=false) extends Module{
   val out_cdb = WireDefault(0.U.asTypeOf(new CDB))
   val can_issue = WireInit(VecInit(Seq.fill(RSWidth)(true.B)))
   val woken = WireDefault(rss)
-  val selected_offset = WireDefault(0.U(4.W))
+  val selected_offset = WireDefault(0.U(rsBits.W))
   selected.foreach(_ := false.B)
   rss := woken
 
@@ -303,14 +289,14 @@ class Executer(val memoryOrdering:Boolean=false) extends Module{
     for (i<-0 until ALU_NUM+2){//receive CDB
       for (j<-0 until RSWidth)
       {
-        when ((j.U(4.W)-l)<(r-l) && io.cdbs(i).valid)
+        when ((j.U(rsBits.W)-l)<(r-l) && io.cdbs(i).valid)
         {
-            when (rss(j).q1 === io.cdbs(i).id.asSInt)
+            when (rss(j).q1 === io.cdbs(i).id.zext)
             {
                 woken(j).q1:=(-1).S
                 woken(j).v1:=io.cdbs(i).value
             }
-            when (rss(j).q2 === io.cdbs(i).id.asSInt)
+            when (rss(j).q2 === io.cdbs(i).id.zext)
             {
                 woken(j).q2:=(-1).S
                 woken(j).v2:=io.cdbs(i).value
@@ -389,7 +375,7 @@ class Executer(val memoryOrdering:Boolean=false) extends Module{
     }
   }
   for (j <- 0 until RSWidth) {
-    when(start_process && (j.U(4.W)-l-1.U)<selected_offset){
+    when(start_process && (j.U(rsBits.W)-l-1.U)<selected_offset){
       rss(j):=woken((j+RSWidth-1)%RSWidth)
     }
   }
@@ -397,7 +383,7 @@ class Executer(val memoryOrdering:Boolean=false) extends Module{
     // Queue compaction preserves program order, so younger entries form a suffix.
     // Wakeups of retained entries still happen in the recovery cycle.
     val keep=VecInit((0 until RSWidth).map{index=>
-      (index.U(4.W)-l)<(r-l) && rss(index).id<=io.clear_id.asUInt
+      (index.U(rsBits.W)-l)<(r-l) && !older(io.clear_id.asUInt,rss(index).id)
     })
     r:=l+PopCount(keep)
   }
@@ -452,7 +438,7 @@ class ALU(val id: Int) extends Executer {
     waiting:=false.B
     discard:=false.B
   }.otherwise{
-  val squash_current=io.squash_valid && in_process && cur_rs.id>io.clear_id.asUInt
+  val squash_current=io.squash_valid && in_process && older(io.clear_id.asUInt,cur_rs.id)
   when(squash_current){discard:=true.B}
   when (in_process===true.B)
   {
@@ -653,8 +639,8 @@ class LSU extends Executer(memoryOrdering=true){
   val loadIndexWidth=math.max(1,log2Ceil(loadConcurrency))
   val lsuIO= IO(new Bundle {
     val robs = Input(Vec(ROBWidth,new ROB))
-    val l = Input(UInt(4.W))
-    val r = Input(UInt(4.W))
+    val l = Input(UInt(robBits.W))
+    val r = Input(UInt(robBits.W))
 
     val addr_valid = Input(Bool())
     val addr_id = Input(UInt(loadIndexWidth.W))
@@ -713,7 +699,7 @@ class LSU extends Executer(memoryOrdering=true){
   }
   val response_fire=response_present && load_valid(response_id)
   when(response_fire && !io.clear_valid && !load_discard(response_id) &&
-    !(io.squash_valid && response_rs.id>io.clear_id.asUInt)){
+    !(io.squash_valid && older(io.clear_id.asUInt,response_rs.id))){
     io.out_cdb.valid:=true.B
     io.out_cdb.id:=response_rs.id
     io.out_cdb.dest:=response_rs.dest
@@ -723,7 +709,7 @@ class LSU extends Executer(memoryOrdering=true){
   // RS blocks unknown/overlapping older stores. Cover the one-cycle gap
   // after a store leaves RS and before its registered CDB marks ROB ready.
   val store_cdb_pending=VecInit((0 until ROBWidth).map{j=>
-    (j.U(4.W)-lsuIO.l)<(lsuIO.r-lsuIO.l) && lsuIO.robs(j).type_ > 0.S &&
+    (j.U(robBits.W)-lsuIO.l)<(lsuIO.r-lsuIO.l) && lsuIO.robs(j).type_ > 0.S &&
       !lsuIO.robs(j).ready && io.cdbs(ALU_NUM).valid &&
       io.cdbs(ALU_NUM).id===lsuIO.robs(j).id
   }).asUInt.orR
@@ -736,14 +722,14 @@ class LSU extends Executer(memoryOrdering=true){
       can_issue(i):=false.B
     }
     when(isLoad(candidate.type_) && store_cdb_pending &&
-      io.cdbs(ALU_NUM).id<candidate.id){
+      older(io.cdbs(ALU_NUM).id,candidate.id)){
       can_issue(i):=false.B
     }
   }
 
   when(io.clear_valid || io.squash_valid){
     for(i<-0 until loadConcurrency){
-      when(io.clear_valid || load_rs(i).id>io.clear_id.asUInt){
+      when(io.clear_valid || older(io.clear_id.asUInt,load_rs(i).id)){
         when(load_valid(i) && load_issued(i) && !(response_fire && response_id===i.U)){
           load_discard(i):=true.B
         }.otherwise{
@@ -769,7 +755,6 @@ class LSU extends Executer(memoryOrdering=true){
 
     val len=WireDefault(0.U(32.W))
     val L=WireDefault(0.U(32.W))
-    val R=WireDefault(0.U(32.W))
     val vals=Wire(Vec(4,UInt(9.W)))
     for(i<-0 until 4){vals(i):=0x100.U}
     when(start_process){
@@ -778,33 +763,43 @@ class LSU extends Executer(memoryOrdering=true){
           Mux(temp_rs.type_ === OP_TYPE.OP_LB || temp_rs.type_ === OP_TYPE.OP_LBU,1.U,0.U)))
       when(len=/=0.U){
         L:=(temp_rs.v1.asSInt+temp_rs.v2(11,0).asSInt).asUInt
-        R:=L+len
-        // Committed stores are older than every ROB store. Apply them first so
-        // younger buffer entries and then younger ROB entries override in order.
-        for(k<-0 until storeBufferWidth){
-          for(j<-0 until 4){
-            val byte_addr=lsuIO.store_addr(k)+j.U
-            val offset=byte_addr-L
-            when(lsuIO.store_valid(k) && lsuIO.store_mask(k)(j) && byte_addr>=L && byte_addr<R){
-              vals(offset(1,0)):=lsuIO.store_value(k)(8*j+7,8*j)
-            }
+        // A store can cover a byte only if its start is within three bytes
+        // of L. Share one full-width difference across the four byte lanes.
+        def bytesFrom(addr: UInt, data: UInt, mask: UInt, active: Bool) = {
+          val delta=L-addr
+          val near=delta(31,2).andR || !delta(31,2).orR
+          val bytes=data.asTypeOf(Vec(4,UInt(8.W)))
+          (0 until 4).map { lane =>
+            val index=delta(2,0)+lane.U
+            val hit=active && near && !index(2) && mask(index(1,0))
+            (hit,bytes(index(1,0)))
           }
         }
-        for(i<-0 until ROBWidth){
-          when(i.U<(lsuIO.r-lsuIO.l)){
-            val rb=Wire(new ROB)
-            rb:=lsuIO.robs(ringIndex(lsuIO.l,i.U))
-            when(rb.ready && rb.id<temp_rs.id && rb.type_ > 0.S &&
-              rb.dest.asUInt<R && rb.dest.asUInt+rb.type_.asUInt>L){
-              for(j<-0 until 4){
-                val offset=Wire(UInt(32.W))
-                offset:=rb.dest.asUInt+j.U-L
-                when(j.S<rb.type_ && offset.asSInt>=0.S && offset<len){
-                  vals(offset(1,0)):=rb.value(8*j+7,8*j)
-                }
-              }
-            }
+        // The store buffer is presented oldest first.
+        for(k<-0 until storeBufferWidth){
+          val bytes=bytesFrom(lsuIO.store_addr(k),lsuIO.store_value(k),
+            lsuIO.store_mask(k),lsuIO.store_valid(k))
+          for(lane<-0 until 4){
+            when(bytes(lane)._1){vals(lane):=bytes(lane)._2}
           }
+        }
+        // Keep wide store data at physical indices. Only the match masks
+        // need circular priority. The wrapped prefix is younger than the
+        // suffix, and within either segment the highest matching index wins.
+        val stores=(0 until ROBWidth).map { slot =>
+          val rb=lsuIO.robs(slot)
+          val live=(slot.U(robBits.W)-lsuIO.l)<(lsuIO.r-lsuIO.l)
+          val mask=Mux(rb.type_ === 1.S,1.U(4.W),Mux(rb.type_ === 2.S,3.U,15.U))
+          bytesFrom(rb.dest.asUInt,rb.value,mask,
+            live && rb.ready && rb.type_ > 0.S && older(rb.id,temp_rs.id))
+        }
+        val wrapped=VecInit((0 until ROBWidth).map(j=>j.U<lsuIO.l)).asUInt
+        for(lane<-0 until 4){
+          val hits=VecInit(stores.map(_(lane)._1)).asUInt
+          val prefix=hits & wrapped
+          val segment=Mux(prefix.orR,prefix,hits)
+          val pick=Reverse(PriorityEncoderOH(Reverse(segment)))
+          when(hits.orR){vals(lane):=Mux1H(pick,stores.map(_(lane)._2))}
         }
         val needs_memory=VecInit((0 until 4).map{i=>i.U<len && vals(i)===0x100.U}).asUInt.orR
         when(needs_memory || response_present){
@@ -813,7 +808,16 @@ class LSU extends Executer(memoryOrdering=true){
           val alloc_id=PriorityEncoder(available.asUInt)
           load_local(alloc_id):= !needs_memory
           load_valid(alloc_id):=true.B
-          load_issued(alloc_id):=false.B
+          // An older buffered request always wins. A just-completed LSU slot
+          // can still belong to a CPU replay, so never bypass on its reuse.
+          val bypass=needs_memory && !request_slots.asUInt.orR &&
+            !(response_fire && response_id===alloc_id)
+          when(bypass){
+            lsuIO.out_valid:=true.B
+            lsuIO.out_id:=alloc_id
+            lsuIO.out_addr:=L
+          }
+          load_issued(alloc_id):=bypass && lsuIO.addr_received
           load_discard(alloc_id):=false.B
           load_rs(alloc_id):=temp_rs
           load_addr(alloc_id):=L

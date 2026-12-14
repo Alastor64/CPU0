@@ -1,5 +1,5 @@
 // CPU 包使用独立的首字母大写名称，避免在 Windows 的大小写不敏感文件系统上
-// 与 cpu.generate 生成目录冲突。
+// 与 generate.Generate 生成目录冲突。
 package CpuCore
 import Config.CPUConfig._
 import Op._
@@ -47,7 +47,7 @@ class CPU extends Module{
     })
     val init = Wire(new Register())
     init.value := 0.U(32.W)
-    init.prod  := -1.S(32.W)
+    init.prod  := -1.S
     val regs = RegInit(VecInit(Seq.fill(32)(init)))
     val pc = RegInit(init)
 
@@ -56,11 +56,11 @@ class CPU extends Module{
     val waiting_val=Reg(UInt(32.W))
 
     val flush=Wire(Bool())
-    val flush_val=Wire(SInt(32.W))
+    val flush_val=Wire(UInt(tagBits.W))
     val newaddr=Wire(UInt(32.W))
 
     regs(0).value:=0.U(32.W)
-    regs(0).prod:=(-1).S(32.W)
+    regs(0).prod:=(-1).S
 
     val Icache=Seq.tabulate(issueWidth) { i =>Module(new Cache(4))}//Icache(i) manages start addr mod 16 = 4i
     val Dcache=Module(new Cache(2))
@@ -74,16 +74,26 @@ class CPU extends Module{
     val decoder = Module(new Decoder)
     val predictor = Module(new Predictor)
 
-    // Ordered AXI responses name an I-cache bank, a load slot, or a store miss.
+    // Prefetch owners share the existing ordered read FIFO. A prefetch does
+    // not take an LSU slot or modify Cache until an actual load uses the word.
+    val prefetchDepth=4
     val loadIndexWidth=math.max(1,log2Ceil(loadConcurrency))
     val readDepth=issueWidth+loadConcurrency
     val readPtrWidth=math.max(1,log2Ceil(readDepth))
-    val readOwnerWidth=math.max(1,log2Ceil(issueWidth+loadConcurrency+1))
     val storeReadOwner=issueWidth+loadConcurrency
-    val read_busy=RegInit(VecInit(Seq.fill(issueWidth+loadConcurrency+1)(false.B)))
+    val prefetchReadOwner=storeReadOwner+1
+    val readOwnerWidth=math.max(1,log2Ceil(prefetchReadOwner+prefetchDepth))
+    val read_busy=RegInit(VecInit(Seq.fill(prefetchReadOwner+prefetchDepth)(false.B)))
+    val prefetch_valid=RegInit(VecInit(Seq.fill(prefetchDepth)(false.B)))
+    val prefetch_addr=Reg(Vec(prefetchDepth,UInt(30.W)))
+    val prefetch_data=Reg(Vec(prefetchDepth,UInt(32.W)))
+    val prefetch_waiters=RegInit(VecInit(Seq.fill(prefetchDepth)(0.U(loadConcurrency.W))))
+    val prefetch_next=RegInit(0.U(log2Ceil(prefetchDepth).W))
+    val prefetch_hint_valid=RegInit(false.B)
+    val prefetch_hint=Reg(UInt(30.W))
     val read_pending=RegInit(false.B)
     val read_addr=Reg(UInt(32.W))
-    val read_owner=Reg(UInt(readOwnerWidth.W))
+    val held_owner=Reg(UInt(readOwnerWidth.W))
     val read_discard=RegInit(false.B)
     val read_owners=Reg(Vec(readDepth,UInt(readOwnerWidth.W)))
     val read_discards=RegInit(VecInit(Seq.fill(readDepth)(false.B)))
@@ -126,13 +136,21 @@ class CPU extends Module{
     val fetch_done=RegInit(VecInit(Seq.fill(issueWidth)(false.B)))
     val fetch_data=Reg(Vec(issueWidth,UInt(32.W)))
     val fetch_predictor=Reg(Vec(issueWidth,UInt(32.W)))
-    val decode_predictor=Reg(Vec(issueWidth,UInt(32.W)))
+    val decode_predictor=WireInit(VecInit(Seq.fill(issueWidth)(0.U(32.W))))
     val fetch_next_pc=Reg(UInt(32.W))
     val fetch_group_num=RegInit(issueWidth.U(32.W))
     val redirect=flush || issuer.io.out_pc_val_changed || io.flush_valid
     val redirect_addr=Mux(flush || io.flush_valid,newaddr,issuer.io.out_new_pc_val)
 
-    io.arvalid:=read_pending;io.araddr:=read_addr
+    val read_selected=WireDefault(false.B)
+    val read_selected_owner=WireDefault(0.U(readOwnerWidth.W))
+    val read_selected_addr=WireDefault(0.U(32.W))
+    // With a free FIFO entry, present an unblocked request immediately.
+    // Under backpressure the holding register preserves both owner and address.
+    val read_bypass=Wire(Bool())
+    val read_owner=Mux(read_pending,held_owner,read_selected_owner)
+    io.arvalid:=read_pending || read_bypass
+    io.araddr:=Mux(read_pending,read_addr,read_selected_addr)
     io.rready:=read_count=/=0.U
     val read_ar_fire=io.arvalid&&io.arready
     val read_r_fire=io.rvalid&&io.rready
@@ -145,7 +163,7 @@ class CPU extends Module{
     val write_send_done=write_sending && (aw_sent || io.awready) && (w_sent || io.wready)
     halt:=halt|committer.io.out_halt
     flush:=committer.io.out_flush
-    flush_val:=committer.io.out_flushval.asSInt
+    flush_val:=committer.io.out_flushval
     newaddr:=committer.io.out_newaddr
     clk:=clk+1.U
     val executers=alus.toSeq ++ Seq(lsu,bru)
@@ -155,13 +173,13 @@ class CPU extends Module{
       executers(i).io.cdbs:=cdbs
       executers(i).io.clear_valid:=io.flush_valid
       executers(i).io.squash_valid:=flush
-      executers(i).io.clear_id:=flush_val
+      executers(i).io.clear_id:=flush_val.zext
       executers(i).io.rs.foreach(_:=0.U.asTypeOf(new RS))
     }
     committer.io.cdbs:=cdbs
     committer.io.clear_valid:=io.flush_valid
     committer.io.store_received:=false.B
-    issuer.io.cdbs:=cdbs
+    issuer.io.restartTag:=Mux(io.flush_valid,0.U,flush_val+1.U)
     issuer.io.clear_valid:=flush || io.flush_valid
     issuer.io.clear_pc:=newaddr
     issuer.io.valid_num:=decoder.io.out_num
@@ -171,16 +189,10 @@ class CPU extends Module{
     issuer.io.robs:=committer.io.out_robs
     issuer.io.committer_space:=committer.io.out_space
     for(i<-0 until ALU_NUM+2){issuer.io.executer_space(i):=executers(i).io.out_space}
-    for(i<-0 until 32){
-      issuer.io.reg(i):=regs(i)
-      for(lane<-0 until issueWidth){
-        when(committer.io.out_reg_valid(lane) && committer.io.out_reg_id(lane)===i.U && i.U=/=0.U){
-          // Later lanes are younger and win same-register writeback/bypass.
-          issuer.io.reg(i).value:=committer.io.out_reg_val(lane)
-          when(regs(i).prod.asUInt===committer.io.out_reg_prod(lane)){issuer.io.reg(i).prod:=(-1).S}
-        }
-      }
-    }
+    // The retiring producer is still visible in completed this cycle.
+    // Tagged reads therefore get its value through the ROB, and untagged
+    // reads can use the registered file without a second commit bypass.
+    issuer.io.reg:=regs
     decoder.io.clear_valid:=redirect
     decoder.io.valid_num:=0.U
     decoder.io.id.foreach(_:=0.U);decoder.io.opcode.foreach(_:=0.U)
@@ -227,45 +239,24 @@ class CPU extends Module{
       cache.io.store_received:=false.B;cache.io.clear_status:=false.B
     }
 
-                //handling issuer output
-                //executer input
-                val num=Wire(UInt(32.W))
-                val cnts=Wire(Vec((issueWidth+1)*(ALU_NUM+2),UInt(32.W)))
-                num:=issuer.io.out_valid
-                for (i<-0 until ALU_NUM+2){
-                    cnts(i):=0.U(32.W)
-                }
-                for (i<-0 until issueWidth){
-                    for (j<-0 until ALU_NUM+2){
-                        cnts((i+1)*(ALU_NUM+2)+j):=cnts(i*(ALU_NUM+2)+j)
-                    }
-                    when (i.U<num){
-                        val tp= Wire(UInt(32.W))
-                        tp := issuer.io.out_executer_type(i)
-                        when (tp<ALU_NUM.U){
-                            for (j<-0 until ALU_NUM)//indexing workaround
-                            {
-                                when (j.U===tp){
-                                    alus(j).io.rs(cnts(i*(ALU_NUM+2)+j)(1,0)):=issuer.io.out_executer_RS(i)
-                                }
-                            }
-                        }.elsewhen(tp===ALU_NUM.U){
-                            lsu.io.rs(cnts(i*(ALU_NUM+2)+ALU_NUM)(1,0)):=issuer.io.out_executer_RS(i)
-                        }.otherwise{
-                            bru.io.rs(cnts(i*(ALU_NUM+2)+ALU_NUM+1)(1,0)):=issuer.io.out_executer_RS(i)
-                        }
-                        for(j<-0 until ALU_NUM+2){when(tp===j.U){cnts((i+1)*(ALU_NUM+2)+j):=cnts(i*(ALU_NUM+2)+j)+1.U}}
-                    }
-                }
-                for (i<-0 until ALU_NUM){
-                    alus(i).io.valid_num:=cnts(issueWidth*(ALU_NUM+2)+i)
-                }
-                lsu.io.valid_num:=cnts(issueWidth*(ALU_NUM+2)+ALU_NUM)
-                bru.io.valid_num:=cnts(issueWidth*(ALU_NUM+2)+ALU_NUM+1)
-                //committer input
-                committer.io.valid_num:=num
-                committer.io.in_robs:= issuer.io.out_ROB
-
+    // Route a lane to its nth slot using the number of earlier requests.
+    // The ALUs are striped across lanes and each accepts at most one here.
+    val num=issuer.io.out_valid
+    for (unit<-0 until ALU_NUM+2){
+      val targets=issuer.io.out_executer_type.map(_===unit.U)
+      val accepted=(0 until issueWidth).map(i=>i.U<num && targets(i))
+      val ports=if(unit<ALU_NUM) (issueWidth+ALU_NUM-1)/ALU_NUM else issueWidth
+      executers(unit).io.valid_num:=PopCount(accepted)
+      for(port<-0 until ports){
+        val pick=(0 until issueWidth).map{i=>
+          val offset=if(i==0) 0.U else PopCount(targets.take(i))
+          targets(i) && offset===port.U
+        }
+        executers(unit).io.rs(port):=Mux1H(pick,issuer.io.out_executer_RS)
+      }
+    }
+    committer.io.valid_num:=num
+    committer.io.in_robs:=issuer.io.out_ROB
 
     // Architectural writeback and rename must not clear a younger producer.
     for(i<-1 until 32){
@@ -312,11 +303,14 @@ class CPU extends Module{
 
 
     // Predict direction and target at fetch, then carry metadata with the group.
-    val fetch_space=issuer.io.out_space>=issueWidth.U+decoder.io.out_num
+    val fetch_space=issuer.io.out_space>=issueWidth.U
     val all_hits=VecInit((0 until issueWidth).map(i=>fetch_done(i)||Icache(i).io.out_hit)).asUInt.andR
     val fetch_complete=fetch_active && all_hits && !redirect && fetch_space
-    val fetch_start = !halt && !redirect && fetch_space && (!fetch_active || fetch_complete) && Icache.map(_.io.out_ready).reduce(_ && _)
-    val fetch_pc=Mux(fetch_complete,fetch_next_pc,pc.value)
+    // Redirect cancels the old lookup in every bank. Query the target at
+    // the same edge, with exactly the same PC used for BTB and bank selection.
+    val fetch_start = !halt && !io.flush_valid && Icache.map(_.io.out_ready).reduce(_ && _) &&
+      (redirect || (fetch_space && (!fetch_active || fetch_complete)))
+    val fetch_pc=Mux(redirect,redirect_addr,Mux(fetch_complete,fetch_next_pc,pc.value))
     val btb_applied=Wire(Vec(issueWidth,Bool()))
     for(i<-0 until issueWidth){
       predictor.io.qaddrs(i):=fetch_pc+(4*i).U
@@ -386,6 +380,28 @@ class CPU extends Module{
       }
     }
 
+    // Snoop offered stores before FIFO acceptance, which can depend on Cache
+    // completion. A dirty line wins on a hit. Eviction kills stale RAM copies
+    // even if their R response is still in flight.
+    val prefetch_busy=VecInit((0 until prefetchDepth).map(i=>read_busy(prefetchReadOwner+i)))
+    val prefetch_invalidate=VecInit((0 until prefetchDepth).map{i=>
+      (committer.io.out_store_valid && committer.io.out_store_addr(31,2)===prefetch_addr(i)) ||
+        (Dcache.io.out_wvalid && Dcache.io.out_waddr(31,2)===prefetch_addr(i))
+    })
+    val demand_lookup=load_dcache_active && load_stage(load_dcache_slot)===0.U
+    val prefetch_matches=VecInit((0 until prefetchDepth).map{i=>
+      demand_lookup && prefetch_valid(i) && !prefetch_invalidate(i) &&
+        prefetch_addr(i)===Dcache.io.out_addr(31,2)
+    })
+    val buffered=prefetch_matches.asUInt & ~prefetch_busy.asUInt
+    val pending=prefetch_matches.asUInt & prefetch_busy.asUInt
+    val prefetch_hit=buffered.orR
+    when(prefetch_hit){
+      // Only a load miss consumes the data. Cache hits still use SRAM.
+      Dcache.io.need_load:=false.B
+      Dcache.io.new_data:=Mux1H(buffered,prefetch_data)
+    }
+
     // Replay reuses the existing Cache allocation and dirty-writeback path.
     load_cancel:=false.B
     when(load_cancel){Dcache.io.clear_status:=true.B}
@@ -430,6 +446,8 @@ class CPU extends Module{
     }
     // A new query may follow a load hit immediately; its active assignment must
     // take priority over the completing query above.
+    // Start pending loads while committed stores still have buffering space.
+    // A full store FIFO drains first so retirement can continue.
     when(!committer_waiting && Dcache.io.out_ready && !flush && !io.flush_valid){
       when(replay_slots.asUInt.orR){
         Dcache.io.load_valid:=true.B
@@ -443,7 +461,8 @@ class CPU extends Module{
           lsu.lsuIO.addr_value:=load_data(replay_slot) >> Cat(load_addr(replay_slot)(1,0),0.U(3.W))
           load_returned(replay_slot):=true.B
         }
-      }.elsewhen(!store_retire_pending && store_count=/=0.U){
+      }.elsewhen(!store_retire_pending && store_count=/=0.U &&
+        (!lsu.lsuIO.out_valid || store_count===storeBufferWidth.U)){
         Dcache.io.store_valid:=true.B
         Dcache.io.addr:=store_buffer_addr(store_head)&"hfffffffc".U
         Dcache.io.wdata:=store_buffer_value(store_head) << Cat(store_buffer_addr(store_head)(1,0),0.U(3.W))
@@ -485,15 +504,43 @@ class CPU extends Module{
       Icache(i).io.new_valid:=read_r_fire && read_owners(read_head)===i.U &&
         !read_discards(read_head) && !redirect
     }
-    Dcache.io.new_valid:=read_r_fire && read_owners(read_head)===storeReadOwner.U
+    val returning_owner=read_owners(read_head)
+    Dcache.io.new_valid:=(read_r_fire && returning_owner===storeReadOwner.U) || prefetch_hit
+    val joined_return=WireDefault(0.U(loadConcurrency.W))
+    val prefetch_join=pending.orR && Dcache.io.out_neednew
+    for(i<-0 until prefetchDepth){
+      val returning=read_r_fire && returning_owner===(prefetchReadOwner+i).U
+      val joining=prefetch_join && pending(i)
+      val waiters=prefetch_waiters(i) | Mux(joining,UIntToOH(load_dcache_slot,loadConcurrency),0.U)
+      when(joining){
+        // AR is already reserved. Leave Cache just as for an ordinary load miss.
+        load_stage(load_dcache_slot):=1.U
+        load_dcache_active:=false.B
+        load_cancel:=true.B
+        prefetch_waiters(i):=waiters
+      }
+      when(returning){
+        // Include a miss joining on the return cycle. An invalidation prevents
+        // future joins but cannot revoke a load that has already claimed its R.
+        joined_return:=waiters
+        prefetch_waiters(i):=0.U
+        prefetch_data(i):=io.rdata
+      }
+      when(prefetch_invalidate(i) || buffered(i) || (returning && waiters.orR)){
+        prefetch_valid(i):=false.B
+      }
+    }
+    val load_returns=VecInit((0 until loadConcurrency).map{i=>
+      joined_return(i) || (read_r_fire && returning_owner===(issueWidth+i).U &&
+        load_valid(i) && load_stage(i)===1.U)
+    })
+    val early_slot=PriorityEncoder(load_returns.asUInt)
     for(i<-0 until loadConcurrency){
-      when(read_r_fire && read_owners(read_head)===(issueWidth+i).U &&
-        load_valid(i) && load_stage(i)===1.U){
+      when(load_returns(i)){
         load_data(i):=io.rdata
         load_stage(i):=2.U
-        // Return immediately when the LSU response port is free. Keep this CPU
-        // slot until replay installs the line, and suppress duplicate completion.
-        when(!cache_response && !replay_response && !load_returned(i)){
+        // One LSU port. Other loads sharing this R complete during replay.
+        when(early_slot===i.U && !cache_response && !replay_response && !load_returned(i)){
           lsu.lsuIO.addr_valid:=true.B
           lsu.lsuIO.addr_id:=i.U
           lsu.lsuIO.addr_value:=io.rdata >> Cat(load_addr(i)(1,0),0.U(3.W))
@@ -509,7 +556,7 @@ class CPU extends Module{
     }
     when(read_ar_fire){
       read_owners(read_tail):=read_owner
-      read_discards(read_tail):=read_discard || (redirect && read_owner<issueWidth.U)
+      read_discards(read_tail):=(read_pending && read_discard) || (redirect && read_owner<issueWidth.U)
       read_tail:=Mux(read_tail===(readDepth-1).U,0.U,read_tail+1.U)
       read_pending:=false.B
     }
@@ -523,9 +570,25 @@ class CPU extends Module{
 
     // D-cache first, then the lowest numbered I-cache bank. Each load slot has
     // its own busy bit, so independent D-cache misses can share the read FIFO.
-    val read_selected=WireDefault(false.B)
-    val read_selected_owner=WireDefault(0.U(readOwnerWidth.W))
-    val read_selected_addr=WireDefault(0.U(32.W))
+    val prefetch_available= ~prefetch_busy.asUInt
+    val prefetch_slot=Mux(prefetch_busy(prefetch_next),PriorityEncoder(prefetch_available),prefetch_next)
+    val duplicate_hint=VecInit((0 until prefetchDepth).map{i=>
+      (prefetch_valid(i) || prefetch_busy(i)) && prefetch_addr(i)===prefetch_hint
+    }).asUInt.orR || VecInit((0 until loadConcurrency).map{i=>
+      load_valid(i) && load_addr(i)(31,2)===prefetch_hint
+    }).asUInt.orR
+    val stored_hint=VecInit((0 until storeBufferWidth).map{i=>
+      store_view_valid(i) && store_view_addr(i)(31,2)===prefetch_hint
+    }).asUInt.orR
+    when(duplicate_hint){prefetch_hint_valid:=false.B}
+    // The demand selectors below override this hint. A prefetch uses the same
+    // read credits, writeback interlock and stable AR register as a demand.
+    when(prefetch_hint_valid && !prefetch_busy.asUInt.andR && !duplicate_hint &&
+      !stored_hint && !committer.io.out_store_valid && !redirect){
+      read_selected:=true.B
+      read_selected_owner:=prefetchReadOwner.U+prefetch_slot
+      read_selected_addr:=Cat(prefetch_hint,0.U(2.W))
+    }
     for(i<-(issueWidth-1) to 0 by -1){
       when(fetch_active && Icache(i).io.out_neednew && !read_busy(i) && !redirect){
         read_selected:=true.B
@@ -535,7 +598,7 @@ class CPU extends Module{
     }
     val load_read_owner=Wire(UInt(readOwnerWidth.W))
     load_read_owner:=issueWidth.U(readOwnerWidth.W)+load_dcache_slot
-    when(load_dcache_active && load_stage(load_dcache_slot)===0.U && Dcache.io.out_neednew &&
+    when(demand_lookup && Dcache.io.out_neednew && !prefetch_matches.asUInt.orR &&
       !read_busy(load_read_owner)){
       read_selected:=true.B
       read_selected_owner:=load_read_owner
@@ -555,18 +618,33 @@ class CPU extends Module{
         read_selected_addr(31,2)===write_addrs(i)(31,2)
     }).asUInt.orR || (Dcache.io.out_wvalid &&
       read_selected_addr(31,2)===Dcache.io.out_waddr(31,2))
-    when((!read_pending || read_ar_fire) && read_credit_available && read_selected && !readBlockedByWrite){
-      read_pending:=true.B
+    val eligible_read=read_selected && !readBlockedByWrite
+    read_bypass:=read_count<readDepth.U && eligible_read
+    when((!read_pending || read_ar_fire) && read_credit_available && eligible_read){
+      // If the old AR fired or the credit came from R this cycle, retain the
+      // new address. Only a direct handshake needs no holding register.
+      read_pending:=read_pending || !read_ar_fire
       read_addr:=read_selected_addr
-      read_owner:=read_selected_owner
+      held_owner:=read_selected_owner
       read_discard:=false.B
       read_busy(read_selected_owner):=true.B
-      when(load_dcache_active && load_stage(load_dcache_slot)===0.U && Dcache.io.out_neednew &&
-        read_selected_owner===load_read_owner){
+      when(read_selected_owner>=prefetchReadOwner.U){
+        prefetch_addr(prefetch_slot):=prefetch_hint
+        prefetch_valid(prefetch_slot):=true.B
+        prefetch_next:=prefetch_slot+1.U
+        prefetch_hint_valid:=false.B
+      }
+      when(demand_lookup && read_selected_owner===load_read_owner){
         load_stage(load_dcache_slot):=1.U
         load_dcache_active:=false.B
         load_cancel:=true.B
       }
+    }
+
+    // Continue a stream on a demand miss or on use of a prefetched word.
+    when(demand_lookup && (Dcache.io.out_neednew || prefetch_hit)){
+      prefetch_hint:=Dcache.io.out_addr(31,2)+2.U
+      prefetch_hint_valid:=Dcache.io.out_addr<"h0ffffff8".U
     }
 
     // MMIO is queued only once and retires only on its own ordered B response.
@@ -607,21 +685,29 @@ class CPU extends Module{
 
     when(redirect){
       pc.value:=redirect_addr
-      fetch_active:=false.B;fetch_done.foreach(_:=false.B)
+      fetch_active:=fetch_start;fetch_done.foreach(_:=false.B)
       Icache.foreach(_.io.clear_status:=true.B)
     }
     when(flush){
       // Rebuild rename from surviving, unretired ROB entries in program order.
       // Same-cycle architectural writeback above is retained. In particular,
       // exclude the retiring prefix so it cannot recreate a dead producer tag.
-      for(reg<-1 until 32){regs(reg).prod:=(-1).S}
-      for(age<-0 until ROBWidth){
-        val rb=committer.io.out_robs(ringIndex(committer.io.out_l,age.U))
-        when(age.U>=committer.io.out_commit_num &&
-          age.U<(committer.io.out_r-committer.io.out_l) && rb.id<=flush_val.asUInt &&
-          rb.type_ === 0.S){
-          for(reg<-1 until 32){when(rb.dest===reg.S){regs(reg).prod:=rb.id.asSInt}}
-        }
+      // Select by physical slot. On wrap the prefix contains the younger
+      // entries. No wide ROB payload needs to rotate with the head pointer.
+      val head=committer.io.out_l
+      val entries=committer.io.out_robs
+      val keep=VecInit((0 until ROBWidth).map { slot =>
+        val rb=entries(slot)
+        val age=slot.U(robBits.W)-head
+        age>=committer.io.out_commit_num && age<(committer.io.out_r-head) &&
+          !older(flush_val,rb.id) && rb.type_ === 0.S
+      }).asUInt
+      val prefix=VecInit((0 until ROBWidth).map(j=>j.U<head)).asUInt
+      for(reg<-1 until 32){
+        val hits=keep & VecInit(entries.map(_.dest===reg.S)).asUInt
+        val wrapped=hits & prefix
+        val pick=Reverse(PriorityEncoderOH(Reverse(Mux(wrapped.orR,wrapped,hits))))
+        regs(reg).prod:=Mux(hits.orR,Mux1H(pick,entries.map(_.id)).zext,(-1).S)
       }
     }
     when(io.flush_valid){

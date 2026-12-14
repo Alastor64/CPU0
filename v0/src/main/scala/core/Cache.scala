@@ -5,9 +5,6 @@ import Config.CPUConfig._
 import chisel3._
 import chisel3.util._
 
-import chisel3.experimental.{ExtModule, IntParam}
-import Config.CPUConfig.setBIT
-
 class Cache(val offsetBIT: Int) extends Module{//issueWidth Icache, 1 Dcache
 //Icache offset=4bit, Dache offset=2bit, tagBIT=32-setBIT-offsetBIT
     val io=IO(new Bundle{
@@ -37,11 +34,15 @@ class Cache(val offsetBIT: Int) extends Module{//issueWidth Icache, 1 Dcache
 
     })
     io.out_wvalid := false.B
+    val setSIZE = if (offsetBIT == 4) iCacheSets else dCacheSets
+    val setBIT = log2Ceil(setSIZE)
     val tagBIT=32-setBIT-offsetBIT
     val n = setSIZE * lineNum
     val valid = RegInit(VecInit(Seq.fill(lineNum)(VecInit(Seq.fill(setSIZE)(false.B)))))
     val dirty = RegInit(VecInit(Seq.fill(lineNum)(VecInit(Seq.fill(setSIZE)(false.B)))))
-    val age = RegInit(VecInit(Seq.fill(lineNum)(VecInit(Seq.fill(setSIZE)(0.U(2.W))))))//age=0,1,2,3
+    // Four-way tree PLRU. Each node points to the child to evict next.
+    require(lineNum == 4)
+    val plru = RegInit(VecInit(Seq.fill(setSIZE)(0.U(3.W))))
 
     val needTag = Reg(UInt(tagBIT.W))
     val lstLoad = RegInit(false.B)
@@ -66,11 +67,18 @@ class Cache(val offsetBIT: Int) extends Module{//issueWidth Icache, 1 Dcache
         ram.addr:=lstIdx;ram.wdata:=0.U;ram.wmask:=0.U
       }
     }
-    // One indexed metadata write per way keeps the same registers and LRU policy.
+    // One indexed write per way for valid and dirty bits.
     val valid_next=Wire(Vec(lineNum,Bool()));val valid_en=WireInit(VecInit(Seq.fill(lineNum)(false.B)))
     val dirty_next=Wire(Vec(lineNum,Bool()));val dirty_en=WireInit(VecInit(Seq.fill(lineNum)(false.B)))
-    val age_next=Wire(Vec(lineNum,UInt(2.W)));val age_en=WireInit(VecInit(Seq.fill(lineNum)(false.B)))
-    for(i<-0 until lineNum){valid_next(i):=valid(i)(lstIdx);dirty_next(i):=dirty(i)(lstIdx);age_next(i):=age(i)(lstIdx)}
+    // Decode the registered lookup index once for all metadata reads.
+    // The tag and data SRAMs still supply the payload on the same cycle.
+    val readSet=UIntToOH(lstIdx,setSIZE)
+    val hitValid=valid.map(way=>Mux1H(readSet,way))
+    val hitDirty=dirty.map(way=>Mux1H(readSet,way))
+    val policy=Mux1H(readSet,plru)
+    val touch=WireDefault(false.B)
+    val touchedWay=WireDefault(0.U(2.W))
+    for(i<-0 until lineNum){valid_next(i):=hitValid(i);dirty_next(i):=hitDirty(i)}
     io.out_ready:=false.B
     io.out_done:=false.B;io.out_hit:=false.B;io.out_rdata:=0.U
     io.out_neednew:=waiting===1.U
@@ -98,27 +106,17 @@ class Cache(val offsetBIT: Int) extends Module{//issueWidth Icache, 1 Dcache
         {
             flag:=0.U//0 for invalid
             missed:=true.B
-            val threshold_age = WireDefault(0.U(2.W))
             for (i<-0 until lineNum){
-                when (valid(i)(lstIdx) && tagRams(i).rdata === needTag){//cache hit, need to update age
+                when (hitValid(i) && tagRams(i).rdata === needTag){//cache hit, update the tree
                     io.out_hit:=true.B
                     flag:=(i+1).U
                     missed:=false.B
                     io.out_rdata:=dataRams(i).rdata
-                    threshold_age:=age(i)(lstIdx)
-                    age_en(i):=true.B;age_next(i):=0.U
+                    touch:=true.B
+                    touchedWay:=i.U
                 }
                 tags(i):=tagRams(i).rdata
                 datas(i):=dataRams(i).rdata
-            }
-            when (missed===false.B){//update age
-                for (i<-0 until lineNum)
-                {
-                    when (age(i)(lstIdx)<threshold_age)
-                    {
-                       age_en(i):=true.B;age_next(i):=age(i)(lstIdx)+1.U
-                    }
-                }
             }
         }
         when ((lstLoad || lstStore) && missed===false.B)//hit
@@ -186,14 +184,14 @@ class Cache(val offsetBIT: Int) extends Module{//issueWidth Icache, 1 Dcache
     }
     when (write_data===true.B)
     {
-        val chosen = WireDefault(0.U(2.W))
-        for(i<-(lineNum-1) to 0 by -1){when(age(i)(lstIdx)===(lineNum-1).U){chosen:=i.U}}
-        for(i<-(lineNum-1) to 0 by -1){when(!valid(i)(lstIdx)){chosen:=i.U}}
+        val chosen = WireDefault(Cat(policy(2),Mux(policy(2),policy(1),policy(0))))
+        for(i<-(lineNum-1) to 0 by -1){when(!hitValid(i)){chosen:=i.U}}
         waiting:=0.U;lstLoad:=false.B;lstStore:=false.B
+        touch:=true.B; touchedWay:=chosen
         completedData:=data
         io.out_done:=true.B;io.out_hit:=true.B;io.out_rdata:=data
         for(i<-0 until lineNum){
-          when(chosen===i.U && valid(i)(lstIdx) && dirty(i)(lstIdx)){
+          when(chosen===i.U && hitValid(i) && hitDirty(i)){
             // Save only the selected victim. SRAM outputs belong to the original lookup.
             pre_waddr:=Cat(Mux(missed,tagRams(i).rdata,tags(i)),lstIdx,0.U(offsetBIT.W))
             pre_wdata:=Mux(missed,dataRams(i).rdata,datas(i))
@@ -220,9 +218,6 @@ class Cache(val offsetBIT: Int) extends Module{//issueWidth Icache, 1 Dcache
 
                 valid_en(i):=true.B;valid_next(i):=true.B
                 dirty_en(i):=true.B;dirty_next(i):=isdirty
-                age_en(i):=true.B;age_next(i):=0.U
-            }.otherwise{
-                age_en(i):=true.B;age_next(i):=Mux(age(i)(lstIdx)===(lineNum-1).U,age(i)(lstIdx),age(i)(lstIdx)+1.U)
             }
         }
     }
@@ -233,7 +228,9 @@ class Cache(val offsetBIT: Int) extends Module{//issueWidth Icache, 1 Dcache
     }
     // Accept a new query after an idle cycle or a load hit. Stores, allocation
     // and refill write SRAM above, so they cannot share that cycle with a query.
-    val cancel_waiting=io.clear_status && !lstStore && waiting===1.U
+    // A redirected fetch cancels either the SRAM lookup or an outstanding
+    // refill. The old response is discarded by the ordered read owner FIFO.
+    val cancel_waiting=io.clear_status && !lstStore && waiting=/=2.U && !write_data
     io.out_ready:=(waiting===0.U && !write_data && !io.clear_status &&
       (!(lstLoad||lstStore) || (lstLoad && io.out_done))) || cancel_waiting
     when(io.out_ready && (io.load_valid || io.store_valid)){
@@ -247,7 +244,11 @@ class Cache(val offsetBIT: Int) extends Module{//issueWidth Icache, 1 Dcache
     for(i<-0 until lineNum){
       when(valid_en(i)){valid(i)(lstIdx):=valid_next(i)}
       when(dirty_en(i)){dirty(i)(lstIdx):=dirty_next(i)}
-      when(age_en(i)){age(i)(lstIdx):=age_next(i)}
+    }
+    when(touch){
+      val high=touchedWay(1)
+      val other = !touchedWay(0)
+      plru(lstIdx):=Cat(!high,Mux(high,other,policy(1)),Mux(high,policy(0),other))
     }
 
 }

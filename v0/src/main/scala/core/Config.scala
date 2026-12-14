@@ -3,10 +3,9 @@ import chisel3._
 import chisel3.util._
 
 object CPUConfig {
-  // Keep modulo-16 arithmetic on an explicit four-bit net before indexing packed
-  // Vec[Bundle] RTL. Otherwise Verilator 5.020 can widen an inlined index sum.
+  // Use the pointer width for wraparound before indexing a packed Vec.
   def ringIndex(ptr: UInt, step: UInt): UInt = {
-    val index = Wire(UInt(4.W))
+    val index = Wire(UInt(ptr.getWidth.W))
     index := ptr + step
     dontTouch(index)
     index
@@ -18,21 +17,38 @@ object CPUConfig {
   val storeBufferWidth: Int = 4
   require(storeBufferWidth >= 1)
   val ROBWidth: Int = 16
-  val RSWidth: Int = 16
+  val RSWidth: Int = 4
   val ALU_NUM: Int = 4
   val issuerBufferWidth: Int = 16
 
+  require(isPow2(ROBWidth) && ROBWidth > issueWidth)
+  require(isPow2(issuerBufferWidth) && issuerBufferWidth > issueWidth)
+  require(isPow2(RSWidth) && RSWidth >= issueWidth)
+  require(isPow2(ALU_NUM) && ALU_NUM >= 2)
+  val robBits = log2Ceil(ROBWidth)
+  val issuePtrBits = log2Ceil(issuerBufferWidth)
+  val rsBits = log2Ceil(RSWidth)
+  val aluBits = log2Ceil(ALU_NUM)
+
+  // Live tags form one contiguous range, even across redirect and wrap.
+  // The signed difference is unambiguous within half the tag space.
+  val tagBits = 6
+  val prodBits = tagBits + 1 // nonnegative tag or -1 for a ready operand
+  require(ROBWidth <= (1 << (tagBits - 1)))
+  def older(a: UInt, b: UInt): Bool = (a - b)(tagBits - 1)
+
   //for Predictor
-  val PBIT: Int = 8
+  val PBIT: Int = 7
   val PSIZE: Int = (1<<PBIT)
   val HISTORY_MASK: Int = (1<<PBIT)-1
-  val KBIT: Int = 4
+  val KBIT: Int = 3
   val KSIZE: Int = (1<<(PBIT+KBIT))
-  val BTB_SETS: Int = 64
+  val BTB_SETS: Int = 32
   require(BTB_SETS >= 2 && isPow2(BTB_SETS))
 
   //for Cache
-  val setSIZE: Int = 256
-  val setBIT: Int = 8
+  val iCacheSets: Int = 64
+  val dCacheSets: Int = 256
+  require(isPow2(iCacheSets) && isPow2(dCacheSets))
   val lineNum: Int = 4
 }
