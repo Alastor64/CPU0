@@ -23,17 +23,20 @@ object CPUConfig {
   require(storeBufferWidth >= 1)
   val ROBWidth: Int = math.max(16, 2 * issueWidth)
   val RSWidth: Int = math.max(4, issueWidth)
-  val ALU_NUM: Int = 4
+  // Each issue lane has one integer pipe. Multiplication and division are
+  // deliberately absent from this scaling: CPU instantiates one shared unit
+  // of each for every issue width.
+  val ALU_NUM: Int = issueWidth
   val issuerBufferWidth: Int = math.max(16, 2 * issueWidth)
 
   require(isPow2(ROBWidth) && ROBWidth > issueWidth)
   require(isPow2(issuerBufferWidth) && issuerBufferWidth > issueWidth)
   require(isPow2(RSWidth) && RSWidth >= issueWidth)
-  require(isPow2(ALU_NUM) && ALU_NUM >= 2)
+  require(isPow2(ALU_NUM) && ALU_NUM >= 1)
   val robBits = log2Ceil(ROBWidth)
   val issuePtrBits = log2Ceil(issuerBufferWidth)
   val rsBits = log2Ceil(RSWidth)
-  val aluBits = log2Ceil(ALU_NUM)
+  val aluBits = math.max(1, log2Ceil(ALU_NUM))
 
   // Live tags form one contiguous range, even across redirect and wrap.
   // The signed difference is unambiguous within half the tag space.

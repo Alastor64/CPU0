@@ -96,7 +96,12 @@ class Issuer extends Module{
   // prefix can issue, so all earlier requests count when testing lane i.
   def earlier(requests:Seq[Bool],i:Int):UInt =
     if(i==0) 0.U else PopCount(requests.take(i))
-  startALU:=startALU+io.out_valid
+  // With one ALU the rotation index must stay on the only valid lane.
+  if (ALU_NUM == 1) {
+    startALU:=0.U
+  } else {
+    startALU:=startALU+io.out_valid
+  }
   val writesReg=packet.map { op =>
     !Seq(OP_TYPE.OP_NONE,OP_TYPE.OP_SB,OP_TYPE.OP_SH,OP_TYPE.OP_SW,
       OP_TYPE.OP_BEQ,OP_TYPE.OP_BNE,OP_TYPE.OP_BLT,OP_TYPE.OP_BGE,
