@@ -5,9 +5,8 @@ import Config.CPUConfig._
 import chisel3._
 import chisel3.util._
 
-class Cache(val offsetBIT: Int, val setSIZE: Int) extends Module{
-// offsetBIT 是行内字节偏移位宽；setSIZE 由调用方根据 I/D Cache 选择。
-// tagBIT=32-setBIT-offsetBIT，因此 I/D Cache 的行长与组数可以独立配置。
+class Cache(val offsetBIT: Int) extends Module{//issueWidth Icache, 1 Dcache
+//Icache offset=4bit, Dache offset=2bit, tagBIT=32-setBIT-offsetBIT
     val io=IO(new Bundle{
         val load_valid = Input(Bool())//load
         val need_load = Input(Bool())//if cache miss when loading, whether need to wait for the new value from the memory
@@ -35,6 +34,7 @@ class Cache(val offsetBIT: Int, val setSIZE: Int) extends Module{
 
     })
     io.out_wvalid := false.B
+    val setSIZE = if (offsetBIT == 4) iCacheSets else dCacheSets
     val setBIT = log2Ceil(setSIZE)
     val tagBIT=32-setBIT-offsetBIT
     val n = setSIZE * lineNum
@@ -64,7 +64,7 @@ class Cache(val offsetBIT: Int, val setSIZE: Int) extends Module{
     for(i<-0 until lineNum){
       for(ram<-Seq(tagRams(i),dataRams(i))){
         ram.clk:=clock;ram.en:=false.B;ram.we:=false.B
-        ram.addr:=lstIdx;ram.wdata:=0.U;ram.wmask:=0.U
+        ram.addr:=io.addr(setBIT+offsetBIT-1,offsetBIT);ram.wdata:=0.U;ram.wmask:=0.U
       }
     }
     // One indexed write per way for valid and dirty bits.
@@ -231,14 +231,19 @@ class Cache(val offsetBIT: Int, val setSIZE: Int) extends Module{
     // A redirected fetch cancels either the SRAM lookup or an outstanding
     // refill. The old response is discarded by the ordered read owner FIFO.
     val cancel_waiting=io.clear_status && !lstStore && waiting=/=2.U && !write_data
-    io.out_ready:=(waiting===0.U && !write_data && !io.clear_status &&
-      (!(lstLoad||lstStore) || (lstLoad && io.out_done))) || cancel_waiting
+    // An idle port or a load tag hit never allocates or writes the SRAM.
+    // Decide readiness directly, independently of refill and victim handling.
+    val tagHit=(0 until lineNum).map(i=>hitValid(i) && tagRams(i).rdata===needTag).reduce(_||_)
+    io.out_ready:=(waiting===0.U && !lstStore && !io.clear_status &&
+      (!lstLoad || tagHit)) || cancel_waiting
     when(io.out_ready && (io.load_valid || io.store_valid)){
       needTag:=tag;lstLoad:=io.load_valid;lstStore:=io.store_valid
       lstData:=io.wdata;lstMask:=io.wmask;lstIdx:=set_idx;pendingAddr:=io.addr
       for(i<-0 until lineNum){
-        tagRams(i).en:=true.B;tagRams(i).addr:=set_idx
-        dataRams(i).en:=true.B;dataRams(i).addr:=set_idx
+        // Writes above override the speculative read address. A read is
+        // accepted only on a free port, so only enables need the handshake.
+        tagRams(i).en:=true.B
+        dataRams(i).en:=true.B
       }
     }
     for(i<-0 until lineNum){
