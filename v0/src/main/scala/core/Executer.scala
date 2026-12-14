@@ -586,6 +586,10 @@ class ALU(val id: Int) extends Executer {
 }
 
 class LSU extends Executer(memoryOrdering=true){
+  // Dynamic one-bit slot IDs need at least two physical elements, even when
+  // the architectural capacity is one. Capacity checks below still admit
+  // only the first loadConcurrency slots.
+  val loadStorageWidth=math.max(2,loadConcurrency)
   val loadIndexWidth=math.max(1,log2Ceil(loadConcurrency))
   val lsuIO= IO(new Bundle {
     val robs = Input(Vec(ROBWidth,new ROB))
@@ -607,13 +611,16 @@ class LSU extends Executer(memoryOrdering=true){
     val store_mask = Input(Vec(storeBufferWidth,UInt(4.W)))
   })
 
-  val load_valid=RegInit(VecInit(Seq.fill(loadConcurrency)(false.B)))
-  val load_issued=RegInit(VecInit(Seq.fill(loadConcurrency)(false.B)))
-  val load_local=RegInit(VecInit(Seq.fill(loadConcurrency)(false.B)))
-  val load_discard=RegInit(VecInit(Seq.fill(loadConcurrency)(false.B)))
-  val load_rs=Reg(Vec(loadConcurrency,new RS))
-  val load_addr=Reg(Vec(loadConcurrency,UInt(32.W)))
-  val load_forwarded=Reg(Vec(loadConcurrency,Vec(4,UInt(9.W))))
+  val load_valid=RegInit(VecInit(Seq.fill(loadStorageWidth)(false.B)))
+  val load_issued=RegInit(VecInit(Seq.fill(loadStorageWidth)(false.B)))
+  val load_local=RegInit(VecInit(Seq.fill(loadStorageWidth)(false.B)))
+  val load_discard=RegInit(VecInit(Seq.fill(loadStorageWidth)(false.B)))
+  val load_rs=Reg(Vec(loadStorageWidth,new RS))
+  val load_addr=Reg(Vec(loadStorageWidth,UInt(32.W)))
+  val load_forwarded=Reg(Vec(loadStorageWidth,Vec(4,UInt(9.W))))
+  val activeLoadValid=VecInit((0 until loadConcurrency).map(i=>load_valid(i)))
+  val allLoadSlotsUsed=activeLoadValid.asUInt.andR
+  val unusedLoadSlot=PriorityEncoder(~activeLoadValid.asUInt)
 
   def isLoad(op:OP_TYPE.Type):Bool={
     op===OP_TYPE.OP_LB || op===OP_TYPE.OP_LBU || op===OP_TYPE.OP_LH ||
@@ -678,7 +685,7 @@ class LSU extends Executer(memoryOrdering=true){
     // In a full table every response index is live, so a response always
     // frees one slot. No indexed valid-bit lookup is needed for selection.
     when((response_present && !isLoad(candidate.type_)) ||
-      (load_valid.asUInt.andR && !response_present && isLoad(candidate.type_))){
+      (allLoadSlotsUsed && !response_present && isLoad(candidate.type_))){
       can_issue(i):=false.B
     }
     when(isLoad(candidate.type_) && store_cdb_pending &&
@@ -704,10 +711,10 @@ class LSU extends Executer(memoryOrdering=true){
     val overlaps=Mux(hint(8),mayCover(hint(7,0)),!fresh || freshOverlap)
     lsuIO.live(j) && rb.type_ > 0.S && older(rb.id,first.id) && overlaps
   }.reduce(_||_)
-  val unused=PriorityEncoder(~load_valid.asUInt)
+  val unused=unusedLoadSlot
   val early= !io.clear_valid && !io.squash_valid && !in_process && r=/=0.U &&
     isLoad(first.type_) && first.q1===(-1).S && first.q2===(-1).S &&
-    !load_valid.asUInt.andR && !request_slots.asUInt.orR &&
+    !allLoadSlotsUsed && !request_slots.asUInt.orR &&
     !bufferedStore && !pendingStore
   // Pending requests have priority. Prepare the address and slot before
   // the age and overlap checks finish. Only out_valid grants a transfer.
@@ -805,7 +812,7 @@ class LSU extends Executer(memoryOrdering=true){
         val needs_memory=selected_offset=/=0.U ||
           VecInit((0 until 4).map{i=>i.U<len && missing(i)}).asUInt.orR
         when(needs_memory || response_present){
-          val alloc_id=Mux(load_valid.asUInt.andR,response_id,unused)
+          val alloc_id=Mux(allLoadSlotsUsed,response_id,unused)
           load_local(alloc_id):= !needs_memory
           load_valid(alloc_id):=true.B
           // Only an already-ready head with no possible first-byte

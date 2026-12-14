@@ -84,6 +84,8 @@ class CPU extends Module{
     // Prefetch owners share the existing ordered read FIFO. A prefetch does
     // not take an LSU slot or modify Cache until an actual load uses the word.
     val prefetchDepth=4
+    val loadStorageWidth=math.max(2,loadConcurrency)
+    val storeStorageWidth=math.max(2,storeBufferWidth)
     val loadIndexWidth=math.max(1,log2Ceil(loadConcurrency))
     val readDepth=issueWidth+loadConcurrency
     val readPtrWidth=math.max(1,log2Ceil(readDepth))
@@ -107,7 +109,9 @@ class CPU extends Module{
     val read_head=RegInit(0.U(readPtrWidth.W))
     val read_tail=RegInit(0.U(readPtrWidth.W))
     val read_count=RegInit(0.U(log2Ceil(readDepth+1).W))
-    val disable_prefetch=(!isPow2(readDepth)).B
+    // Narrow load tables cannot safely hold the prefetch waiter bookkeeping
+    // alongside a demand fill; retain prefetch for the original 4+ slot setup.
+    val disable_prefetch=(!isPow2(readDepth) || loadConcurrency<4).B
     // Keep accepted victims until their ordered B responses. AW/W for the
     // next entry can proceed while earlier entries wait for their responses.
     val writeDepth=4
@@ -123,18 +127,18 @@ class CPU extends Module{
     val write_pending_count=RegInit(0.U(log2Ceil(writeDepth+1).W))
     val write_exit_queued=RegInit(false.B)
     val aw_sent=RegInit(false.B);val w_sent=RegInit(false.B)
-    val load_valid=RegInit(VecInit(Seq.fill(loadConcurrency)(false.B)))
-    val load_returned=RegInit(VecInit(Seq.fill(loadConcurrency)(false.B)))
-    val load_stage=Reg(Vec(loadConcurrency,UInt(2.W))) // 0 lookup, 1 R, 2 replay ready, 3 replaying
-    val load_addr=Reg(Vec(loadConcurrency,UInt(32.W)))
-    val load_data=Reg(Vec(loadConcurrency,UInt(32.W)))
+    val load_valid=RegInit(VecInit(Seq.fill(loadStorageWidth)(false.B)))
+    val load_returned=RegInit(VecInit(Seq.fill(loadStorageWidth)(false.B)))
+    val load_stage=Reg(Vec(loadStorageWidth,UInt(2.W))) // 0 lookup, 1 R, 2 replay ready, 3 replaying
+    val load_addr=Reg(Vec(loadStorageWidth,UInt(32.W)))
+    val load_data=Reg(Vec(loadStorageWidth,UInt(32.W)))
     val load_dcache_active=RegInit(false.B)
     val load_dcache_slot=Reg(UInt(loadIndexWidth.W))
     val load_cancel=RegInit(false.B)
     val storePtrWidth=math.max(1,log2Ceil(storeBufferWidth))
-    val store_buffer_addr=Reg(Vec(storeBufferWidth,UInt(32.W)))
-    val store_buffer_value=Reg(Vec(storeBufferWidth,UInt(32.W)))
-    val store_buffer_mask=Reg(Vec(storeBufferWidth,UInt(4.W)))
+    val store_buffer_addr=Reg(Vec(storeStorageWidth,UInt(32.W)))
+    val store_buffer_value=Reg(Vec(storeStorageWidth,UInt(32.W)))
+    val store_buffer_mask=Reg(Vec(storeStorageWidth,UInt(4.W)))
     val store_head=RegInit(0.U(storePtrWidth.W))
     val store_tail=RegInit(0.U(storePtrWidth.W))
     val store_count=RegInit(0.U(log2Ceil(storeBufferWidth+1).W))
