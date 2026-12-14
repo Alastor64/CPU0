@@ -17,11 +17,14 @@ object CPUConfig {
   val issueWidthBits = log2Ceil(issueWidth)
   val fetchWordBits = math.max(1, issueWidthBits)
   val iCacheOffsetBits = log2Ceil(issueWidth * 4)
-  val loadConcurrency: Int = 4
+  // Each issue lane may track one outstanding load and one buffered store.
+  val loadConcurrency: Int = issueWidth
   require(loadConcurrency >= 1)
-  val storeBufferWidth: Int = 4
+  val storeBufferWidth: Int = issueWidth
   require(storeBufferWidth >= 1)
-  val ROBWidth: Int = math.max(16, 2 * issueWidth)
+  // Keep four full issue packets in flight to absorb dependencies, cache
+  // misses, and branch recovery without immediately stopping fetch.
+  val ROBWidth: Int = 4 * issueWidth
   val RSWidth: Int = math.max(4, issueWidth)
   // Each issue lane has one integer pipe. Multiplication and division are
   // deliberately absent from this scaling: CPU instantiates one shared unit
