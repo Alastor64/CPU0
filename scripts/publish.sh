@@ -65,6 +65,9 @@ if [ ! -f "$rtl" ]; then
   exit 1
 fi
 
+# 2) 只优化生成 RTL 的 Verilator 仿真方式，不修改 Chisel 或综合逻辑。
+"$scripts_dir/optimize-generated-sv.sh" "$rtl"
+
 dest="$submit/$generated_rel"
 if [ -f "$dest" ] && cmp -s -- "$rtl" "$dest"; then
   echo "[publish] 生成物与提交仓库里的一致，无需复制"
@@ -76,7 +79,7 @@ else
   echo "[publish] 写入 $dest"
 fi
 
-# 2) 维护 filelist：只在缺少条目时追加一行，绝不动其它内容
+# 3) 维护 filelist：只在缺少条目时追加一行，绝不动其它内容
 filelist="$submit/$filelist_rel"
 if grep -qE "^[[:space:]]*generated/$rtl_name([[:space:]]|$)" "$filelist"; then
   echo "[publish] filelist 里已有 generated/$rtl_name"
@@ -89,7 +92,7 @@ else
   echo "[publish] 向 filelist 追加 generated/$rtl_name"
 fi
 
-# 3) 记下来源版本，便于复盘本次提交对应哪份 Chisel 源码
+# 4) 记下来源版本，便于复盘本次提交对应哪份 Chisel 源码
 source_hash=$(git -C "$MY_ROOT" rev-parse --short HEAD)
 message="Generate Verilog from CPU0@$source_hash"
 

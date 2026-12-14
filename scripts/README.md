@@ -23,6 +23,7 @@
 | `area.sh` | 只生成（或复用）RTL 并测量综合面积，不编译或运行仿真 |
 | `synth.sh` | 用 Yosys 估算面积，用 OpenSTA 估算时序 |
 | `publish.sh` | 把生成的 CPU RTL 同步到 `CPU-submit`，可选提交和推送 |
+| `optimize-generated-sv.sh` | 给生成 RTL 添加纯 Verilator 仿真属性 |
 
 ## 一次性准备
 
@@ -290,9 +291,10 @@ scripts/synth.sh counter_w8 learn/build/synth_counter \
 `publish.sh` 使用固定的 `v0` 导出主类，执行以下流程：
 
 1. 调用 `gen.sh` 生成 `v0/build/generated/student_top.sv`
-2. 复制到 `CPU-submit/verilog/generated/student_top.sv`
-3. 如果 `verilog/filelist.f` 缺少条目，追加 `generated/student_top.sv`
-4. 根据当前 `my` 仓库提交生成可追溯的提交信息
+2. 调用 `optimize-generated-sv.sh` 优化生成 RTL 的 Verilator 仿真代码
+3. 复制到 `CPU-submit/verilog/generated/student_top.sv`
+4. 如果 `verilog/filelist.f` 缺少条目，追加 `generated/student_top.sv`
+5. 根据当前 `my` 仓库提交生成可追溯的提交信息
 
 用法：
 
@@ -312,6 +314,17 @@ scripts/publish.sh --push        # 更新、提交并推送到个人远端 origi
 推送只使用 `CPU-submit` 的 `origin`，不会使用课程框架的只读 `upstream`。
 `--dry-run` 不会修改 `CPU-submit`，但仍会执行 Chisel 生成，因此
 `v0/build/generated/` 会更新。
+
+### `optimize-generated-sv.sh`
+
+```sh
+scripts/optimize-generated-sv.sh path/to/student_top.sv
+```
+
+脚本给生成 RTL 中一行式动态移位 wire 添加 `public_flat_rd` 的 Verilator
+元注释。Verilator 原本会在每个 Mux1H 使用处重复内联大型 one-hot 移位；
+保留一个只读公共变量后，每个周期只需计算一次。该注释会被 Yosys 忽略，
+不会修改 CPU 的 Chisel 源码、综合网表、面积或时序。脚本幂等，可重复运行。
 
 可通过环境变量指定提交仓库位置：
 
