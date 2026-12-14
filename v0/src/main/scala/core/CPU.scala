@@ -59,11 +59,22 @@ class CPU extends Module{
     val flush_val=Wire(UInt(tagBits.W))
     val newaddr=Wire(UInt(32.W))
 
+    // 返回 PC 在当前 issueWidth 个字组成的取指块内的字偏移。
+    // issueWidth 已约束为 2 的幂，因此低位切片天然等价于模运算。
+    def fetchBlockWordOffset(addr: UInt): UInt = {
+      if (issueWidth == 1) 0.U(fetchWordBits.W)
+      else addr(fetchWordBits + 1, 2)
+    }
+
     regs(0).value:=0.U(32.W)
     regs(0).prod:=(-1).S
 
-    val Icache=Seq.tabulate(issueWidth) { i =>Module(new Cache(4))}//Icache(i) manages start addr mod 16 = 4i
-    val Dcache=Module(new Cache(2))
+    // I-Cache 每个 bank 负责取指块中的一个固定字位置，因此行长也随
+    // issueWidth 增长；Set 数量仍由 Config 中的 iCacheSets 独立控制。
+    val Icache=Seq.tabulate(issueWidth) { _ =>
+      Module(new Cache(iCacheOffsetBits, iCacheSets))
+    }
+    val Dcache=Module(new Cache(2, dCacheSets))
     val committer=Module(new Committer)
     val alus = Seq.tabulate(ALU_NUM) { i =>Module(new ALU(i))}
     val lsu=Module(new LSU)
@@ -329,7 +340,8 @@ class CPU extends Module{
       when(fetch_active && Icache(i).io.out_hit){fetch_done(i):=true.B;fetch_data(i):=Icache(i).io.out_rdata}
     }
     when(fetch_complete){
-      for(start<-0 until issueWidth){when(pc.value(3,2)===start.U){
+      val pcWordOffset = fetchBlockWordOffset(pc.value)
+      for(start<-0 until issueWidth){when(pcWordOffset===start.U){
         for(i<-0 until issueWidth){
           val bank=(start+i)%issueWidth
           decoder.io.id(i):=pc.value+(4*i).U
@@ -366,14 +378,17 @@ class CPU extends Module{
       fetch_active:=true.B
       fetch_next_pc:=btb_next_pc
       fetch_group_num:=btb_group_num
-      for(start<-0 until issueWidth){when(fetch_pc(3,2)===start.U){
+      val fetchWordOffset = fetchBlockWordOffset(fetch_pc)
+      for(start<-0 until issueWidth){when(fetchWordOffset===start.U){
         for(i<-0 until issueWidth){
           val bank=(start+i)%issueWidth
           fetch_predictor(bank):=Cat(btb_applied(i),predictor.io.out(i)(30,0))
         }
       }}
       for(bank<-0 until issueWidth){
-        val offset=(bank.U(2.W)-fetch_pc(3,2))
+        // 同一银行在任何起始相位都取得对齐块中的固定字位置。
+        // 减法按取指块宽度回绕，所以跨越块边界时地址自然落到下一块。
+        val offset=(bank.U(fetchWordBits.W)-fetchWordOffset)
         Icache(bank).io.addr:=fetch_pc+(offset<<2)
         Icache(bank).io.load_valid:=true.B
         fetch_done(bank):=false.B
