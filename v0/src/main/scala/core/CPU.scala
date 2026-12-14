@@ -59,11 +59,18 @@ class CPU extends Module{
     val flush_val=Wire(UInt(tagBits.W))
     val newaddr=Wire(UInt(32.W))
 
+    def fetchBlockWordOffset(addr: UInt): UInt = {
+      if(issueWidth==1) 0.U(fetchWordBits.W)
+      else addr(issueWidthBits+1,2)
+    }
+
     regs(0).value:=0.U(32.W)
     regs(0).prod:=(-1).S
 
-    val Icache=Seq.tabulate(issueWidth) { i =>Module(new Cache(4))}//Icache(i) manages start addr mod 16 = 4i
-    val Dcache=Module(new Cache(2))
+    val Icache=Seq.tabulate(issueWidth) { _ =>
+      Module(new Cache(iCacheOffsetBits,iCacheSets))
+    }
+    val Dcache=Module(new Cache(2,dCacheSets))
     val committer=Module(new Committer)
     val alus = Seq.tabulate(ALU_NUM) { i =>Module(new ALU(i))}
     val lsu=Module(new LSU)
@@ -100,6 +107,7 @@ class CPU extends Module{
     val read_head=RegInit(0.U(readPtrWidth.W))
     val read_tail=RegInit(0.U(readPtrWidth.W))
     val read_count=RegInit(0.U(log2Ceil(readDepth+1).W))
+    val disable_prefetch=(!isPow2(readDepth)).B
     // Keep accepted victims until their ordered B responses. AW/W for the
     // next entry can proceed while earlier entries wait for their responses.
     val writeDepth=4
@@ -338,7 +346,8 @@ class CPU extends Module{
       when(fetch_active && Icache(i).io.out_hit){fetch_done(i):=true.B;fetch_data(i):=Icache(i).io.out_rdata}
     }
     locally {
-      for(start<-0 until issueWidth){when(pc.value(3,2)===start.U){
+      val pcWordOffset=fetchBlockWordOffset(pc.value)
+      for(start<-0 until issueWidth){when(pcWordOffset===start.U){
         for(i<-0 until issueWidth){
           val bank=(start+i)%issueWidth
           decoder.io.id(i):=pc.value+(4*i).U
@@ -380,7 +389,8 @@ class CPU extends Module{
       fetch_active:=true.B
       fetch_next_pc:=btb_next_pc
       fetch_group_num:=btb_group_num
-      for(start<-0 until issueWidth){when(fetch_pc(3,2)===start.U){
+      val fetchWordOffset=fetchBlockWordOffset(fetch_pc)
+      for(start<-0 until issueWidth){when(fetchWordOffset===start.U){
         for(i<-0 until issueWidth){
           val bank=(start+i)%issueWidth
           fetch_predictor(bank):=Cat(btb_applied(i),predictor.io.out(i)(30,0))
@@ -388,11 +398,17 @@ class CPU extends Module{
       }}
       fetch_done.foreach(_:=false.B)
     }
-    for(bank<-0 until issueWidth){
-      val crosses=bank.U<fetch_pc(3,2)
-      val line=fetch_pc(31,4)+crosses
-      Icache(bank).io.addr:=Cat(line,bank.U(2.W),fetch_pc(1,0))
-      Icache(bank).io.load_valid:=fetch_start
+    if(issueWidth==1){
+      Icache(0).io.addr:=fetch_pc
+      Icache(0).io.load_valid:=fetch_start
+    }else{
+      val fetchWordOffset=fetchBlockWordOffset(fetch_pc)
+      for(bank<-0 until issueWidth){
+        val crosses=bank.U(issueWidthBits.W)<fetchWordOffset
+        val block=fetch_pc(31,issueWidthBits+2)+crosses
+        Icache(bank).io.addr:=Cat(block,bank.U(issueWidthBits.W),fetch_pc(1,0))
+        Icache(bank).io.load_valid:=fetch_start
+      }
     }
 
     // Snoop the registered FIFO insertion. At the enqueue edge the store
@@ -600,7 +616,7 @@ class CPU extends Module{
     when(duplicate_hint){prefetch_hint_valid:=false.B}
     // The demand selectors below override this hint. A prefetch uses the same
     // read credits, writeback interlock and stable AR register as a demand.
-    when(prefetch_hint_valid && !prefetch_busy.asUInt.andR && !duplicate_hint &&
+    when(!disable_prefetch && prefetch_hint_valid && !prefetch_busy.asUInt.andR && !duplicate_hint &&
       !stored_hint && !redirect){
       read_selected:=true.B
       read_selected_owner:=prefetchReadOwner.U+prefetch_slot
