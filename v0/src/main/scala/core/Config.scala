@@ -12,6 +12,15 @@ object CPUConfig {
   }
 
   val issueWidth: Int = 4
+  // 取指块固定按 issueWidth 个字对齐。只有 2 的幂次才能让低位截断
+  // 等价于对块大小取模，从而使跨块取指和 bank 轮转保持简单且无除法器。
+  require(issueWidth >= 1 && isPow2(issueWidth),
+    "issueWidth must be a positive power of two")
+  val issueWidthBits: Int = log2Ceil(issueWidth)
+  // issueWidth = 1 时没有需要保存的块内字偏移，但仍保留 1 bit 以生成合法端口。
+  val fetchWordBits: Int = math.max(1, issueWidthBits)
+  // 每个 bank 保存取指块中的一个字；行长随取指宽度等比例增长。
+  val iCacheOffsetBits: Int = log2Ceil(issueWidth * 4)
   val loadConcurrency: Int = 4
   require(loadConcurrency >= 1)
   val storeBufferWidth: Int = 4
